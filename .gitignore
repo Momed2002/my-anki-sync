@@ -1,0 +1,14 @@
+# Dependencies
+node_modules/
+
+# Local Obsidian plugin user data & internal card state (do not commit personal vault state)
+data.json
+
+# OS & Editor files
+.DS_Store
+Thumbs.db
+*.swp
+*.swo
+*~
+.idea/
+.vscode/

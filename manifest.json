@@ -1,0 +1,9 @@
+{
+  "id": "my-anki-sync",
+  "name": "My Anki Sync",
+  "version": "1.1.0",
+  "minAppVersion": "1.0.0",
+  "description": "Synchronizes flashcards (::, :::, ?, ??, Cloze) and interactive Image Occlusion cards from Obsidian notes to Anki via AnkiConnect.",
+  "author": "Custom Plugin",
+  "isDesktopOnly": false
+}

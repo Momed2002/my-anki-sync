@@ -1,0 +1,10 @@
+{
+  "name": "my-anki-sync",
+  "version": "1.1.0",
+  "description": "Obsidian Plugin: Synchronize flashcards and interactive Image Occlusion cards to Anki via AnkiConnect",
+  "main": "main.js",
+  "scripts": {
+    "build": "node build.mjs",
+    "test": "node --test tests/plugin.test.js"
+  }
+}
