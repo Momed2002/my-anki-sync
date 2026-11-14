@@ -8,7 +8,6 @@
  * - Multi-line Basic (Question \n ? \n Answer) & Reversed (Question \n ?? \n Answer)
  * - Cloze deletions (==highlight==, {{curly}}, **bold**, custom patterns)
  * - Image Occlusion (`~~~anki-occlusion ... ~~~` blocks)
- * - Full compatibility with obsidian-spaced-repetition <!--SR:...--> comments
  */
 
 const {
@@ -18,7 +17,7 @@ const {
 } = require("./deckResolver");
 
 const ANKI_ID_COMMENT_REGEX = /<!--\s*anki:(\d+)\s*-->/i;
-const SR_COMMENT_ONLY_REGEX = /^\s*(?:<!--\s*(?:SR:[^>]*|anki:\d+)\s*-->\s*)+$/i;
+const ANKI_COMMENT_LINE_REGEX = /^\s*<!--\s*anki:(\d+)\s*-->\s*$/i;
 const INLINE_DECK_DIRECTIVE_REGEX = /^\s*(?:@?deck|kategorie|anki-deck)\s*:(?!:)\s*(.+)$/i;
 
 /**
@@ -59,6 +58,19 @@ function computeCardHash(type, front, back) {
  */
 function escapeRegExp(str) {
   return String(str).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+/**
+ * Safely decode URI components without throwing on literal '%' characters.
+ * @param {string} str
+ * @returns {string}
+ */
+function safeDecodeURIComponent(str) {
+  try {
+    return decodeURIComponent(str);
+  } catch (_) {
+    return str;
+  }
 }
 
 /**
@@ -113,7 +125,7 @@ function parseOcclusionBlock(rawBody, defaultMode = "hide-all") {
       if (wikiMatch) {
         imageRef = wikiMatch[1].trim();
       } else if (mdMatch) {
-        imageRef = decodeURIComponent(mdMatch[1].trim());
+        imageRef = safeDecodeURIComponent(mdMatch[1].trim());
       } else {
         imageRef = rawImg.replace(/^\[\[|\]\]$/g, "").trim();
       }
@@ -236,6 +248,88 @@ function serializeOcclusionBlock({ imageRef, header = "", extra = "", mode = "hi
 }
 
 /**
+ * Compute lines that belong to closed fenced code blocks (``` / ~~~) or closed $$ math blocks,
+ * along with any `anki-occlusion` blocks. Unclosed blocks at EOF only mark their opening line
+ * so subsequent flashcards in the note are never swallowed or accidentally deleted.
+ */
+function computeBlockLines(lines, startIdx = 0) {
+  const lineInBlock = new Array(lines.length).fill(false);
+  const occlusionBlocks = []; // { startLine, endLine, body }
+  let inFence = false;
+  let fenceChar = "";
+  let fenceLen = 0;
+  let fenceLang = "";
+  let fenceStartLine = -1;
+  let inMathBlock = false;
+  let mathStartLine = -1;
+
+  for (let i = startIdx; i < lines.length; i++) {
+    const line = lines[i];
+    const trimmed = line.trim();
+
+    if (!inMathBlock) {
+      const fenceMatch = line.match(/^\s*(`{3,}|~{3,})\s*([^\n]*)$/);
+      if (fenceMatch) {
+        const marker = fenceMatch[1];
+        const infoStr = (fenceMatch[2] || "").trim().toLowerCase();
+        if (!inFence) {
+          inFence = true;
+          fenceChar = marker[0];
+          fenceLen = marker.length;
+          fenceLang = infoStr;
+          fenceStartLine = i;
+          continue;
+        } else if (marker[0] === fenceChar && marker.length >= fenceLen && infoStr === "") {
+          for (let k = fenceStartLine; k <= i; k++) {
+            lineInBlock[k] = true;
+          }
+          if (fenceLang === "anki-occlusion" || fenceLang === "image-occlusion") {
+            occlusionBlocks.push({
+              startLine: fenceStartLine,
+              endLine: i,
+              body: lines.slice(fenceStartLine + 1, i).join("\n")
+            });
+          }
+          inFence = false;
+          fenceChar = "";
+          fenceLen = 0;
+          fenceLang = "";
+          fenceStartLine = -1;
+          continue;
+        }
+      }
+    }
+
+    if (inFence) {
+      continue;
+    }
+
+    if (trimmed.startsWith("$$") && (trimmed === "$$" || !trimmed.slice(2).includes("$$"))) {
+      if (!inMathBlock) {
+        inMathBlock = true;
+        mathStartLine = i;
+      } else {
+        for (let k = mathStartLine; k <= i; k++) {
+          lineInBlock[k] = true;
+        }
+        inMathBlock = false;
+        mathStartLine = -1;
+      }
+      continue;
+    }
+  }
+
+  if (inFence && fenceStartLine >= 0) {
+    lineInBlock[fenceStartLine] = true;
+  }
+  if (inMathBlock && mathStartLine >= 0) {
+    lineInBlock[mathStartLine] = true;
+  }
+
+  return { lineInBlock, occlusionBlocks };
+}
+
+/**
  * Parse YAML frontmatter, inline tags, and top-level deck directives from a markdown document.
  */
 function parseMetadata(lines) {
@@ -245,14 +339,19 @@ function parseMetadata(lines) {
   let frontmatterEndLine = -1;
 
   if (lines.length > 0 && lines[0].trim() === "---") {
-    let inTagsList = false;
     for (let i = 1; i < lines.length; i++) {
-      const rawLine = lines[i];
-      const trimmed = rawLine.trim();
+      const trimmed = lines[i].trim();
       if (trimmed === "---" || trimmed === "...") {
         frontmatterEndLine = i;
         break;
       }
+    }
+  }
+
+  if (frontmatterEndLine > 0) {
+    let inTagsList = false;
+    for (let i = 1; i < frontmatterEndLine; i++) {
+      const rawLine = lines[i];
 
       const deckMatch = rawLine.match(
         /^(?:deck|kategorie|category|anki-deck|ankiDeck)\s*:\s*(.+)$/i
@@ -306,25 +405,12 @@ function parseMetadata(lines) {
     }
   }
 
-  let inFence = false;
-  let fenceMarker = "";
   const startIdx = frontmatterEndLine >= 0 ? frontmatterEndLine + 1 : 0;
+  const { lineInBlock } = computeBlockLines(lines, startIdx);
 
   for (let i = startIdx; i < lines.length; i++) {
+    if (lineInBlock[i]) continue;
     const line = lines[i];
-    const fenceMatch = line.match(/^\s*(`{3,}|~{3,})/);
-    if (fenceMatch) {
-      const marker = fenceMatch[1][0];
-      if (!inFence) {
-        inFence = true;
-        fenceMarker = marker;
-      } else if (marker === fenceMarker) {
-        inFence = false;
-        fenceMarker = "";
-      }
-      continue;
-    }
-    if (inFence) continue;
 
     const inlineDeckMatch = line.match(INLINE_DECK_DIRECTIVE_REGEX);
     if (inlineDeckMatch && !firstInlineDeck) {
@@ -354,7 +440,7 @@ function parseMetadata(lines) {
 }
 
 /**
- * Strip <!--anki:12345--> and <!--SR:...--> comments from text while returning any found Anki ID.
+ * Strip <!--anki:12345--> comments from text while returning any found Anki ID.
  */
 function extractAndStripAnkiComment(text) {
   let ankiId = null;
@@ -364,36 +450,77 @@ function extractAndStripAnkiComment(text) {
   }
   const cleanText = text
     .replace(/<!--\s*anki:\d+\s*-->/gi, "")
-    .replace(/<!--\s*SR:[^>]*-->/gi, "")
     .trimEnd();
   return { cleanText, ankiId };
 }
 
 /**
- * Scan all consecutive HTML comment lines (<!--SR:...--> and <!--anki:...-->)
- * immediately following `afterLineIdx`.
+ * Check ONLY the first line immediately following `afterLineIdx` for an `<!--anki:ID-->` comment.
  */
 function consumeTrailingCommentLines(lines, afterLineIdx, lineInBlock, consumedLines) {
   let ankiId = null;
   let idCommentLine = null;
   let lastCommentLine = afterLineIdx;
 
-  for (let k = afterLineIdx + 1; k < lines.length; k++) {
-    if (lineInBlock[k]) break;
-    const trimmed = lines[k].trim();
-    if (!SR_COMMENT_ONLY_REGEX.test(trimmed)) {
-      break;
-    }
-    consumedLines.add(k);
-    lastCommentLine = k;
-    const extracted = extractAndStripAnkiComment(trimmed);
-    if (extracted.ankiId !== null) {
-      ankiId = extracted.ankiId;
-      idCommentLine = k;
+  const nextIdx = afterLineIdx + 1;
+  if (nextIdx < lines.length && !lineInBlock[nextIdx]) {
+    const trimmed = lines[nextIdx].trim();
+    const match = trimmed.match(ANKI_COMMENT_LINE_REGEX);
+    if (match) {
+      ankiId = Number(match[1]);
+      idCommentLine = nextIdx;
+      lastCommentLine = nextIdx;
+      consumedLines.add(nextIdx);
     }
   }
 
   return { ankiId, idCommentLine, lastCommentLine };
+}
+
+/**
+ * Find the last unblocked line in [startLine, endLine] containing an `<!--anki:ID-->` comment.
+ */
+function findInlineCommentLine(lines, lineInBlock, startLine, endLine) {
+  for (let k = endLine; k >= startLine; k--) {
+    if (!lineInBlock[k] && ANKI_ID_COMMENT_REGEX.test(lines[k])) {
+      return k;
+    }
+  }
+  return null;
+}
+
+/**
+ * Find matched inline code span ranges [start, end) on a single line so unmatched
+ * backticks do not mask subsequent card separators.
+ * @param {string} line
+ * @returns {Array<[number, number]>}
+ */
+function findInlineCodeRanges(line) {
+  const runs = [];
+  let idx = 0;
+  while (idx < line.length) {
+    if (line[idx] === "`") {
+      const start = idx;
+      while (idx < line.length && line[idx] === "`") {
+        idx++;
+      }
+      runs.push({ start, end: idx, len: idx - start });
+    } else {
+      idx++;
+    }
+  }
+
+  const ranges = [];
+  for (let i = 0; i < runs.length; i++) {
+    for (let j = i + 1; j < runs.length; j++) {
+      if (runs[j].len === runs[i].len && runs[j].start > runs[i].end) {
+        ranges.push([runs[i].start, runs[j].end]);
+        i = j;
+        break;
+      }
+    }
+  }
+  return ranges;
 }
 
 /**
@@ -404,17 +531,24 @@ function consumeTrailingCommentLines(lines, afterLineIdx, lineInBlock, consumedL
 function splitSingleLineBySeparator(line, separator) {
   if (!separator) return null;
 
-  let inInlineCode = false;
+  const codeRanges = findInlineCodeRanges(line);
+  let codeRangeIdx = 0;
   let curlyDepth = 0;
 
   for (let i = 0; i <= line.length - separator.length; i++) {
-    const ch = line[i];
-
-    if (ch === "`") {
-      inInlineCode = !inInlineCode;
+    while (codeRangeIdx < codeRanges.length && i >= codeRanges[codeRangeIdx][1]) {
+      codeRangeIdx++;
+    }
+    if (
+      codeRangeIdx < codeRanges.length &&
+      i >= codeRanges[codeRangeIdx][0] &&
+      i < codeRanges[codeRangeIdx][1]
+    ) {
+      i = codeRanges[codeRangeIdx][1] - 1;
       continue;
     }
-    if (inInlineCode) continue;
+
+    const ch = line[i];
 
     if (ch === "{" && line[i + 1] === "{") {
       curlyDepth++;
@@ -462,9 +596,14 @@ function compileCustomClozePattern(patternStr) {
     const prefix = escapeRegExp(structMatch[1]);
     const idSep = escapeRegExp(structMatch[2]);
     const hintSep = escapeRegExp(structMatch[3]);
-    const suffix = escapeRegExp(structMatch[4]);
+    const rawSuffix = structMatch[4];
+    const suffix = rawSuffix === "}}" ? "\\}\\}(?!\\})" : escapeRegExp(rawSuffix);
+    const bodyExpr =
+      structMatch[1] === "{{" && rawSuffix === "}}"
+        ? "(?:(?!\\{\\{)[^\\n])+?"
+        : "[\\s\\S]+?";
     return new RegExp(
-      `${prefix}(?:(\\d+)${idSep})?([\\s\\S]+?)(?:${hintSep}([^\\n]+?))?${suffix}`,
+      `${prefix}(?:(\\d+)${idSep})?(${bodyExpr})(?:${hintSep}([^\\n]+?))?${suffix}`,
       "g"
     );
   }
@@ -487,7 +626,7 @@ function processClozeText(text, settings) {
   let nextAutoClozeNum = 1;
 
   const existingAnkiClozes = [];
-  working = working.replace(/\{\{c(\d+)::([\s\S]+?)\}\}/g, (match, numStr) => {
+  working = working.replace(/\{\{c(\d+)::((?:(?!\{\{)[\s\S])+?)\}\}(?!\})/g, (match, numStr) => {
     hasCloze = true;
     const num = Number(numStr);
     if (num >= nextAutoClozeNum) {
@@ -552,7 +691,7 @@ function processClozeText(text, settings) {
 
   if (settings.convertCurlyBracketsToClozes) {
     working = working.replace(
-      /\{\{(?:(\d+);;)?([^{}\n]+?)(?:;;([^{}\n]+?))?\}\}/g,
+      /\{\{(?:(\d+);;)?((?:(?!\{\{)[^\n])+?)(?:;;((?:(?!\{\{)[^\n])+?))?\}\}(?!\})/g,
       (fullMatch, idStr, answer, hint) => {
         const res = makeAnkiCloze(idStr, answer, hint);
         return res !== null ? res : fullMatch;
@@ -579,7 +718,7 @@ function stripTriggerTagsFromCardText(text, settings) {
   let result = text;
   for (const tag of triggerTags) {
     const escaped = escapeRegExp(tag);
-    const regex = new RegExp(`(?:^|\\s)${escaped}(?:\\/[a-zA-Z0-9_\\-äöüÄÖÜß./]*)?(?=\\s|$)`, "gi");
+    const regex = new RegExp(`(?:^|[ \\t]+)${escaped}(?:\\/[a-zA-Z0-9_\\-äöüÄÖÜß./]*)?(?=\\s|$)`, "gim");
     result = result.replace(regex, "");
   }
   return result.trim();
@@ -620,68 +759,8 @@ function parseNote(content, notePath, settings, options = {}) {
     .replace(/\.md$/i, "");
 
   // Precompute fenced code blocks, anki-occlusion blocks, and $$ math blocks
-  const lineInBlock = new Array(lines.length).fill(false);
-  const occlusionBlocks = []; // { startLine, endLine, body }
-  let inFence = false;
-  let fenceChar = "";
-  let fenceLen = 0;
-  let fenceLang = "";
-  let fenceStartLine = -1;
-  let inMathBlock = false;
-
   const startLineIdx = metadata.frontmatterEndLine >= 0 ? metadata.frontmatterEndLine + 1 : 0;
-
-  for (let i = startLineIdx; i < lines.length; i++) {
-    const line = lines[i];
-    const trimmed = line.trim();
-
-    if (!inMathBlock) {
-      const fenceMatch = line.match(/^\s*(`{3,}|~{3,})\s*([^\n]*)$/);
-      if (fenceMatch) {
-        const marker = fenceMatch[1];
-        const infoStr = (fenceMatch[2] || "").trim().toLowerCase();
-        if (!inFence) {
-          inFence = true;
-          fenceChar = marker[0];
-          fenceLen = marker.length;
-          fenceLang = infoStr;
-          fenceStartLine = i;
-          lineInBlock[i] = true;
-          continue;
-        } else if (marker[0] === fenceChar && marker.length >= fenceLen && infoStr === "") {
-          lineInBlock[i] = true;
-          if (fenceLang === "anki-occlusion" || fenceLang === "image-occlusion") {
-            occlusionBlocks.push({
-              startLine: fenceStartLine,
-              endLine: i,
-              body: lines.slice(fenceStartLine + 1, i).join("\n")
-            });
-          }
-          inFence = false;
-          fenceChar = "";
-          fenceLen = 0;
-          fenceLang = "";
-          fenceStartLine = -1;
-          continue;
-        }
-      }
-    }
-
-    if (inFence) {
-      lineInBlock[i] = true;
-      continue;
-    }
-
-    if (trimmed.startsWith("$$") && (trimmed === "$$" || !trimmed.slice(2).includes("$$"))) {
-      lineInBlock[i] = true;
-      inMathBlock = !inMathBlock;
-      continue;
-    }
-
-    if (inMathBlock) {
-      lineInBlock[i] = true;
-    }
-  }
+  const { lineInBlock, occlusionBlocks } = computeBlockLines(lines, startLineIdx);
 
   const headingStack = [];
   const getHeadingContext = (excludeHeadingLine = -1) => {
@@ -730,19 +809,18 @@ function parseNote(content, notePath, settings, options = {}) {
         lineDeckMap[k] = currentDeckName;
       }
 
-      const trailing = consumeTrailingCommentLines(
-        lines,
-        ob.endLine,
-        lineInBlock,
-        consumedLines
-      );
-
       const parsedOcclusion = parseOcclusionBlock(
         ob.body,
         settings.defaultOcclusionMode || "hide-all"
       );
 
       if (parsedOcclusion) {
+        const trailing = consumeTrailingCommentLines(
+          lines,
+          ob.endLine,
+          lineInBlock,
+          consumedLines
+        );
         cards.push({
           type: "occlusion",
           front: parsedOcclusion.header || `Bildverdeckung (${parsedOcclusion.imageRef})`,
@@ -760,9 +838,11 @@ function parseNote(content, notePath, settings, options = {}) {
             parsedOcclusion.extra
           )
         });
+        i = trailing.lastCommentLine;
+      } else {
+        i = ob.endLine;
       }
 
-      i = trailing.lastCommentLine;
       blockStartLine = i + 1;
       continue;
     }
@@ -786,7 +866,7 @@ function parseNote(content, notePath, settings, options = {}) {
         continue;
       }
 
-      if (SR_COMMENT_ONLY_REGEX.test(trimmed)) {
+      if (ANKI_COMMENT_LINE_REGEX.test(trimmed)) {
         consumedLines.add(i);
         blockStartLine = i + 1;
         continue;
@@ -830,7 +910,7 @@ function parseNote(content, notePath, settings, options = {}) {
           qStart < i &&
           !lineInBlock[qStart] &&
           (lines[qStart].trim() === "" ||
-            SR_COMMENT_ONLY_REGEX.test(lines[qStart].trim()) ||
+            ANKI_COMMENT_LINE_REGEX.test(lines[qStart].trim()) ||
             consumedLines.has(qStart))
         ) {
           qStart++;
@@ -863,11 +943,10 @@ function parseNote(content, notePath, settings, options = {}) {
             if (!lineInBlock[j]) {
               if (endMarker && jTrim === endMarker) {
                 aEnd = j;
-                consumedLines.add(j);
                 break;
               }
 
-              if (SR_COMMENT_ONLY_REGEX.test(jTrim)) {
+              if (ANKI_COMMENT_LINE_REGEX.test(jTrim)) {
                 break;
               }
 
@@ -884,28 +963,31 @@ function parseNote(content, notePath, settings, options = {}) {
 
             answerLines.push(jRaw);
             aEnd = j;
-            consumedLines.add(j);
           }
 
-          const trailing = consumeTrailingCommentLines(
-            lines,
-            aEnd,
-            lineInBlock,
-            consumedLines
-          );
-
           if (answerLines.length > 0) {
-            for (let k = qStart; k <= aEnd; k++) {
-              consumedLines.add(k);
-            }
-
             const rawFront = stripTriggerTagsFromCardText(questionLines.join("\n"), settings);
             const rawBackWithCheck = extractAndStripAnkiComment(answerLines.join("\n"));
-            const foundAnkiId =
-              trailing.ankiId !== null ? trailing.ankiId : rawBackWithCheck.ankiId;
             const rawBack = stripTriggerTagsFromCardText(rawBackWithCheck.cleanText, settings);
 
             if (rawFront && rawBack) {
+              const trailing = consumeTrailingCommentLines(
+                lines,
+                aEnd,
+                lineInBlock,
+                consumedLines
+              );
+              for (let k = qStart; k <= aEnd; k++) {
+                consumedLines.add(k);
+              }
+
+              let idCommentLine = trailing.idCommentLine;
+              if (idCommentLine === null && rawBackWithCheck.ankiId !== null) {
+                idCommentLine = findInlineCommentLine(lines, lineInBlock, i + 1, aEnd);
+              }
+
+              const foundAnkiId =
+                trailing.ankiId !== null ? trailing.ankiId : rawBackWithCheck.ankiId;
               const type = isReversed ? "reversed" : "basic";
               cards.push({
                 type,
@@ -915,7 +997,7 @@ function parseNote(content, notePath, settings, options = {}) {
                 deckName: currentDeckName,
                 startLine: qStart,
                 endLine: aEnd,
-                idCommentLine: trailing.idCommentLine,
+                idCommentLine,
                 ankiId: foundAnkiId,
                 hash: computeCardHash(type, rawFront, rawBack)
               });
@@ -944,30 +1026,33 @@ function parseNote(content, notePath, settings, options = {}) {
       }
 
       if (matchedSingle) {
+        const frontExtracted = extractAndStripAnkiComment(matchedSingle.front);
         const frontClean = stripTriggerTagsFromCardText(
-          extractAndStripAnkiComment(matchedSingle.front).cleanText,
+          frontExtracted.cleanText,
           settings
         );
         const backExtracted = extractAndStripAnkiComment(matchedSingle.back);
         const backClean = stripTriggerTagsFromCardText(backExtracted.cleanText, settings);
 
-        const trailing = consumeTrailingCommentLines(
-          lines,
-          i,
-          lineInBlock,
-          consumedLines
-        );
-
-        const foundAnkiId =
-          trailing.ankiId !== null ? trailing.ankiId : backExtracted.ankiId;
-        const idCommentLine =
-          trailing.idCommentLine !== null
-            ? trailing.idCommentLine
-            : backExtracted.ankiId !== null
-            ? i
-            : null;
-
         if (frontClean && backClean) {
+          const trailing = consumeTrailingCommentLines(
+            lines,
+            i,
+            lineInBlock,
+            consumedLines
+          );
+
+          const inlineAnkiId =
+            backExtracted.ankiId !== null ? backExtracted.ankiId : frontExtracted.ankiId;
+          const foundAnkiId =
+            trailing.ankiId !== null ? trailing.ankiId : inlineAnkiId;
+          const idCommentLine =
+            trailing.idCommentLine !== null
+              ? trailing.idCommentLine
+              : inlineAnkiId !== null
+              ? i
+              : null;
+
           consumedLines.add(i);
           cards.push({
             type: matchedSingle.type,
@@ -1001,7 +1086,7 @@ function parseNote(content, notePath, settings, options = {}) {
     if (
       !lineInBlock[pStart] &&
       (lineTrim === "" ||
-        SR_COMMENT_ONLY_REGEX.test(lineTrim) ||
+        ANKI_COMMENT_LINE_REGEX.test(lineTrim) ||
         /^\s*#{1,6}\s+/.test(lines[pStart]) ||
         INLINE_DECK_DIRECTIVE_REGEX.test(lines[pStart]))
     ) {
@@ -1016,7 +1101,7 @@ function parseNote(content, notePath, settings, options = {}) {
       if (
         !lineInBlock[pEnd + 1] &&
         (nextTrim === "" ||
-          SR_COMMENT_ONLY_REGEX.test(nextTrim) ||
+          ANKI_COMMENT_LINE_REGEX.test(nextTrim) ||
           /^\s*#{1,6}\s+/.test(nextRaw) ||
           INLINE_DECK_DIRECTIVE_REGEX.test(nextRaw))
       ) {
@@ -1058,12 +1143,10 @@ function parseNote(content, notePath, settings, options = {}) {
         );
         const foundAnkiId =
           trailing.ankiId !== null ? trailing.ankiId : strippedComment.ankiId;
-        const idCommentLine =
-          trailing.idCommentLine !== null
-            ? trailing.idCommentLine
-            : strippedComment.ankiId !== null
-            ? pEnd
-            : null;
+        let idCommentLine = trailing.idCommentLine;
+        if (idCommentLine === null && strippedComment.ankiId !== null) {
+          idCommentLine = findInlineCommentLine(lines, lineInBlock, pStart, pEnd) ?? pEnd;
+        }
 
         const contextParts = settings.includeHeadingContext
           ? [
@@ -1142,7 +1225,11 @@ function applyAnkiIdsToNoteContent(content, cardIdUpdates, settings) {
         lines[card.idCommentLine] = `${targetLine.trimEnd()} ${commentTag}`;
       }
     } else if (settings.commentOnSameLine && card.startLine === card.endLine) {
-      lines[card.endLine] = `${lines[card.endLine].trimEnd()} ${commentTag}`;
+      if (ANKI_ID_COMMENT_REGEX.test(lines[card.endLine])) {
+        lines[card.endLine] = lines[card.endLine].replace(ANKI_ID_COMMENT_REGEX, commentTag);
+      } else {
+        lines[card.endLine] = `${lines[card.endLine].trimEnd()} ${commentTag}`;
+      }
     } else {
       lines.splice(card.endLine + 1, 0, commentTag);
     }
@@ -1154,6 +1241,8 @@ function applyAnkiIdsToNoteContent(content, cardIdUpdates, settings) {
 module.exports = {
   ANKI_ID_COMMENT_REGEX,
   INLINE_DECK_DIRECTIVE_REGEX,
+  safeDecodeURIComponent,
+  computeBlockLines,
   computeCardHash,
   parseOcclusionBlock,
   serializeOcclusionBlock,

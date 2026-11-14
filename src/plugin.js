@@ -9,6 +9,8 @@ const {
   parseNote,
   parseOcclusionBlock,
   serializeOcclusionBlock,
+  computeBlockLines,
+  safeDecodeURIComponent,
   INLINE_DECK_DIRECTIVE_REGEX
 } = require("./parser");
 const {
@@ -120,7 +122,7 @@ function findImagesAndOcclusionsInNote(content) {
     const wikiRegex = /!\[\[([^\]|]+)(?:\|[^\]]+)?\]\]/g;
     let wm;
     while ((wm = wikiRegex.exec(line)) !== null) {
-      const ref = wm[1].trim();
+      const ref = wm[1].trim().replace(/\\/g, "/").split("#")[0].trim();
       if (/\.(png|jpe?g|gif|webp|svg|bmp)$/i.test(ref)) {
         items.push({
           kind: "image-line",
@@ -135,7 +137,12 @@ function findImagesAndOcclusionsInNote(content) {
     const mdRegex = /!\[[^\]]*\]\(([^)]+)\)/g;
     let mm;
     while ((mm = mdRegex.exec(line)) !== null) {
-      const ref = decodeURIComponent(mm[1].trim());
+      const rawRef = mm[1].trim();
+      const ref = safeDecodeURIComponent(rawRef)
+        .replace(/\\/g, "/")
+        .split("#")[0]
+        .split("?")[0]
+        .trim();
       if (/\.(png|jpe?g|gif|webp|svg|bmp)$/i.test(ref)) {
         items.push({
           kind: "image-line",
@@ -192,6 +199,7 @@ class ImageOcclusionModal extends obsidian.Modal {
     this.selectedIndices = new Set();
     this.keyDownHandler = null;
     this.activeDragCleanup = null;
+    this.isSaving = false;
   }
 
   onOpen() {
@@ -375,6 +383,7 @@ class ImageOcclusionModal extends obsidian.Modal {
       const cleanup = () => {
         window.removeEventListener("pointermove", onMove);
         window.removeEventListener("pointerup", onUpWrapper);
+        window.removeEventListener("pointercancel", onUpWrapper);
         this.activeDragCleanup = null;
       };
       const onUpWrapper = (upEv) => {
@@ -384,6 +393,7 @@ class ImageOcclusionModal extends obsidian.Modal {
       this.activeDragCleanup = cleanup;
       window.addEventListener("pointermove", onMove);
       window.addEventListener("pointerup", onUpWrapper);
+      window.addEventListener("pointercancel", onUpWrapper);
     };
 
     const updateToolbarState = () => {
@@ -699,61 +709,74 @@ class ImageOcclusionModal extends obsidian.Modal {
   }
 
   async saveOcclusionToNote(triggerSync = false) {
-    const content = await this.app.vault.read(this.file);
-    const lineEnding = content.includes("\r\n") ? "\r\n" : "\n";
-    const lines = content.replace(/\r\n/g, "\n").split("\n");
-    const start = this.currentItem.startLine;
-    const end = this.currentItem.endLine;
+    if (this.isSaving) return;
+    this.isSaving = true;
+    try {
+      const content = await this.app.vault.read(this.file);
+      const lineEnding = content.includes("\r\n") ? "\r\n" : "\n";
+      const lines = content.replace(/\r\n/g, "\n").split("\n");
+      const start = this.currentItem.startLine;
+      const end = this.currentItem.endLine;
 
-    if (this.rects.length === 0) {
-      if (this.currentItem.kind === "occlusion-block") {
-        // Revert occlusion block back to normal image embed if all shapes were deleted
-        lines.splice(start, end - start + 1, `![[${this.imageRef}]]`);
-        await this.app.vault.modify(this.file, lines.join(lineEnding));
+      if (this.rects.length === 0) {
+        if (this.currentItem.kind === "occlusion-block") {
+          // Revert occlusion block back to normal image embed if all shapes were deleted
+          let removeCount = end - start + 1;
+          if (
+            end + 1 < lines.length &&
+            /^\s*<!--\s*anki:\d+\s*-->\s*$/i.test(lines[end + 1])
+          ) {
+            removeCount++;
+          }
+          lines.splice(start, removeCount, `![[${this.imageRef}]]`);
+          await this.app.vault.modify(this.file, lines.join(lineEnding));
+          new obsidian.Notice(
+            t(
+              "Alle Formen gelöscht – zurück zum normalen Bild umgewandelt.",
+              "All shapes deleted – reverted to standard image."
+            )
+          );
+          this.close();
+          return;
+        }
         new obsidian.Notice(
           t(
-            "Alle Formen gelöscht – zurück zum normalen Bild umgewandelt.",
-            "All shapes deleted – reverted to standard image."
+            "Bitte ziehe mindestens ein Rechteck oder eine Ellipse auf dem Bild auf.",
+            "Please draw at least one rectangle or ellipse on the image."
           )
         );
-        this.close();
         return;
       }
+
+      const blockText = serializeOcclusionBlock({
+        imageRef: this.imageRef,
+        header: this.header,
+        extra: this.extra,
+        mode: this.mode,
+        rects: this.rects
+      });
+
+      lines.splice(start, end - start + 1, ...blockText.split("\n"));
+      await this.app.vault.modify(this.file, lines.join(lineEnding));
+
+      const uniqueCards = new Set(this.rects.map((r) => r.clozeNum)).size;
       new obsidian.Notice(
         t(
-          "Bitte ziehe mindestens ein Rechteck oder eine Ellipse auf dem Bild auf.",
-          "Please draw at least one rectangle or ellipse on the image."
+          `Image Occlusion gespeichert (${this.rects.length} Formen → ${uniqueCards} Anki-Karte${
+            uniqueCards === 1 ? "" : "n"
+          }).`,
+          `Image Occlusion saved (${this.rects.length} shapes → ${uniqueCards} Anki card${
+            uniqueCards === 1 ? "" : "s"
+          }).`
         )
       );
-      return;
-    }
+      this.close();
 
-    const blockText = serializeOcclusionBlock({
-      imageRef: this.imageRef,
-      header: this.header,
-      extra: this.extra,
-      mode: this.mode,
-      rects: this.rects
-    });
-
-    lines.splice(start, end - start + 1, ...blockText.split("\n"));
-    await this.app.vault.modify(this.file, lines.join(lineEnding));
-
-    const uniqueCards = new Set(this.rects.map((r) => r.clozeNum)).size;
-    new obsidian.Notice(
-      t(
-        `Image Occlusion gespeichert (${this.rects.length} Formen → ${uniqueCards} Anki-Karte${
-          uniqueCards === 1 ? "" : "n"
-        }).`,
-        `Image Occlusion saved (${this.rects.length} shapes → ${uniqueCards} Anki card${
-          uniqueCards === 1 ? "" : "s"
-        }).`
-      )
-    );
-    this.close();
-
-    if (triggerSync) {
-      await this.plugin.syncSingleNote(this.file, true);
+      if (triggerSync) {
+        await this.plugin.syncSingleNote(this.file, true);
+      }
+    } finally {
+      this.isSaving = false;
     }
   }
 }
@@ -769,6 +792,7 @@ class SetDeckModal extends obsidian.Modal {
     this.deckValue =
       currentDeck === "Default" || currentDeck === "Standard" ? "" : currentDeck;
     this.existingAnkiDecks = existingAnkiDecks;
+    this.isSaving = false;
   }
 
   onOpen() {
@@ -831,59 +855,72 @@ class SetDeckModal extends obsidian.Modal {
   }
 
   async saveDeckToNote() {
-    const normalized = normalizeDeckString(this.deckValue);
-    if (!normalized) {
+    if (this.isSaving) return;
+    this.isSaving = true;
+    try {
+      const normalized = normalizeDeckString(this.deckValue);
+      if (!normalized) {
+        new obsidian.Notice(
+          t("Bitte einen gültigen Deck-Namen eingeben.", "Please enter a valid deck name.")
+        );
+        return;
+      }
+
+      const content = await this.app.vault.read(this.file);
+      const lineEnding = content.includes("\r\n") ? "\r\n" : "\n";
+      const lines = content.replace(/\r\n/g, "\n").split("\n");
+      let updated = false;
+
+      let frontmatterEnd = -1;
+      if (lines.length > 0 && lines[0].trim() === "---") {
+        for (let i = 1; i < lines.length; i++) {
+          if (lines[i].trim() === "---" || lines[i].trim() === "...") {
+            frontmatterEnd = i;
+            break;
+          }
+        }
+      }
+
+      if (frontmatterEnd > 0) {
+        for (let i = 1; i < frontmatterEnd; i++) {
+          if (/^(?:deck|kategorie|category|anki-deck|ankiDeck)\s*:/i.test(lines[i])) {
+            lines[i] = `deck: ${normalized}`;
+            updated = true;
+            break;
+          }
+        }
+      }
+
+      if (!updated) {
+        const scanStart = frontmatterEnd >= 0 ? frontmatterEnd + 1 : 0;
+        const { lineInBlock } = computeBlockLines(lines, scanStart);
+        for (let i = scanStart; i < lines.length; i++) {
+          if (lineInBlock[i]) continue;
+          if (INLINE_DECK_DIRECTIVE_REGEX.test(lines[i])) {
+            lines[i] = `deck: ${normalized}`;
+            updated = true;
+            break;
+          }
+        }
+      }
+
+      if (!updated) {
+        const insertIdx = frontmatterEnd >= 0 ? frontmatterEnd + 1 : 0;
+        if (lines[insertIdx] && lines[insertIdx].trim().startsWith("#")) {
+          lines.splice(insertIdx + 1, 0, `deck: ${normalized}`);
+        } else {
+          lines.splice(insertIdx, 0, `deck: ${normalized}`);
+        }
+      }
+
+      await this.app.vault.modify(this.file, lines.join(lineEnding));
       new obsidian.Notice(
-        t("Bitte einen gültigen Deck-Namen eingeben.", "Please enter a valid deck name.")
+        t(`Deck gesetzt auf: ${normalized}`, `Deck set to: ${normalized}`)
       );
-      return;
+      this.close();
+    } finally {
+      this.isSaving = false;
     }
-
-    const content = await this.app.vault.read(this.file);
-    const lineEnding = content.includes("\r\n") ? "\r\n" : "\n";
-    const lines = content.replace(/\r\n/g, "\n").split("\n");
-    let updated = false;
-
-    let frontmatterEnd = -1;
-    if (lines.length > 0 && lines[0].trim() === "---") {
-      for (let i = 1; i < lines.length; i++) {
-        if (lines[i].trim() === "---" || lines[i].trim() === "...") {
-          frontmatterEnd = i;
-          break;
-        }
-        if (/^(?:deck|kategorie|category|anki-deck|ankiDeck)\s*:/i.test(lines[i])) {
-          lines[i] = `deck: ${normalized}`;
-          updated = true;
-          break;
-        }
-      }
-    }
-
-    if (!updated) {
-      const scanStart = frontmatterEnd >= 0 ? frontmatterEnd + 1 : 0;
-      for (let i = scanStart; i < lines.length; i++) {
-        if (INLINE_DECK_DIRECTIVE_REGEX.test(lines[i])) {
-          lines[i] = `deck: ${normalized}`;
-          updated = true;
-          break;
-        }
-      }
-    }
-
-    if (!updated) {
-      const insertIdx = frontmatterEnd >= 0 ? frontmatterEnd + 1 : 0;
-      if (lines[insertIdx] && lines[insertIdx].trim().startsWith("#")) {
-        lines.splice(insertIdx + 1, 0, `deck: ${normalized}`);
-      } else {
-        lines.splice(insertIdx, 0, `deck: ${normalized}`);
-      }
-    }
-
-    await this.app.vault.modify(this.file, lines.join(lineEnding));
-    new obsidian.Notice(
-      t(`Deck gesetzt auf: ${normalized}`, `Deck set to: ${normalized}`)
-    );
-    this.close();
   }
 
   onClose() {
@@ -1582,6 +1619,7 @@ class MyAnkiSettingTab extends obsidian.PluginSettingTab {
  */
 class MyAnkiSyncPlugin extends obsidian.Plugin {
   async onload() {
+    this.isSyncing = false;
     await this.loadSettings();
 
     // Ribbon Icon: Sync all flashcards
@@ -1616,27 +1654,34 @@ class MyAnkiSyncPlugin extends obsidian.Plugin {
       // Ignore clicks inside our own modal
       if (target.closest(".my-anki-io-modal")) return;
 
+      const occlusionCard = target.closest(".my-anki-io-embed-card");
       const imgEmbed = target.closest(".internal-embed.image-embed, .image-embed");
       const isImgTag = target.tagName === "IMG" && target.closest(".markdown-rendered, .cm-editor");
 
-      if (!imgEmbed && !isImgTag) return;
+      if (!imgEmbed && !isImgTag && !occlusionCard) return;
 
       const activeFile = this.app.workspace.getActiveFile();
       if (!activeFile || activeFile.extension !== "md") return;
 
       // Extract image name/path from the clicked element
       let clickedImageRef =
+        occlusionCard?.dataset?.imageRef ||
         imgEmbed?.getAttribute("src") ||
-        imgEmbed?.getAttribute("alt") ||
-        target.getAttribute("alt") ||
         "";
 
       if (!clickedImageRef && target.tagName === "IMG") {
         const rawSrc = target.getAttribute("src") || "";
-        try {
-          const cleanUrl = decodeURIComponent(rawSrc.split("?")[0]);
+        const cleanUrl = safeDecodeURIComponent(rawSrc.split("?")[0].split("#")[0]);
+        if (cleanUrl && !cleanUrl.startsWith("data:")) {
           clickedImageRef = cleanUrl.split("/").pop() || "";
-        } catch (_) {}
+        }
+      }
+
+      if (!clickedImageRef) {
+        clickedImageRef =
+          imgEmbed?.getAttribute("alt") ||
+          target.getAttribute("alt") ||
+          "";
       }
 
       if (!clickedImageRef) return;
@@ -1644,8 +1689,7 @@ class MyAnkiSyncPlugin extends obsidian.Plugin {
       ev.preventDefault();
       ev.stopPropagation();
 
-      const inOcclusionEmbed = Boolean(target.closest(".my-anki-io-embed-card"));
-      const preferKind = inOcclusionEmbed ? "occlusion-block" : "image-line";
+      const preferKind = occlusionCard ? "occlusion-block" : "image-line";
 
       const menu = new obsidian.Menu();
       menu.addItem((item) => {
@@ -1664,27 +1708,62 @@ class MyAnkiSyncPlugin extends obsidian.Plugin {
       menu.showAtMouseEvent(ev);
     });
 
-    // Migrate internalCardState & pendingOfflineNotes when a note is renamed or moved
+    // Migrate internalCardState & pendingOfflineNotes when a note or folder is renamed or moved
     this.registerEvent(
       this.app.vault.on("rename", async (file, oldPath) => {
-        if (!file || file.extension !== "md") return;
+        if (!file || !oldPath) return;
         let changed = false;
-        if (
-          this.settings.internalCardState &&
-          this.settings.internalCardState[oldPath]
-        ) {
-          this.settings.internalCardState[file.path] =
-            this.settings.internalCardState[oldPath];
-          delete this.settings.internalCardState[oldPath];
-          changed = true;
-        }
-        if (Array.isArray(this.settings.pendingOfflineNotes)) {
-          const idx = this.settings.pendingOfflineNotes.indexOf(oldPath);
-          if (idx !== -1) {
-            this.settings.pendingOfflineNotes[idx] = file.path;
+
+        const isFolder =
+          (obsidian.TFolder && file instanceof obsidian.TFolder) ||
+          (typeof file.extension === "undefined" && Array.isArray(file.children));
+
+        if (isFolder) {
+          const oldPrefix = oldPath.endsWith("/") ? oldPath : `${oldPath}/`;
+          const newPrefix = file.path.endsWith("/") ? file.path : `${file.path}/`;
+
+          if (this.settings.internalCardState) {
+            for (const key of Object.keys(this.settings.internalCardState)) {
+              if (key.startsWith(oldPrefix)) {
+                const newKey = newPrefix + key.slice(oldPrefix.length);
+                this.settings.internalCardState[newKey] =
+                  this.settings.internalCardState[key];
+                delete this.settings.internalCardState[key];
+                changed = true;
+              }
+            }
+          }
+
+          if (Array.isArray(this.settings.pendingOfflineNotes)) {
+            this.settings.pendingOfflineNotes = this.settings.pendingOfflineNotes.map(
+              (p) => {
+                if (p.startsWith(oldPrefix)) {
+                  changed = true;
+                  return newPrefix + p.slice(oldPrefix.length);
+                }
+                return p;
+              }
+            );
+          }
+        } else if (file.extension === "md") {
+          if (
+            this.settings.internalCardState &&
+            this.settings.internalCardState[oldPath]
+          ) {
+            this.settings.internalCardState[file.path] =
+              this.settings.internalCardState[oldPath];
+            delete this.settings.internalCardState[oldPath];
             changed = true;
           }
+          if (Array.isArray(this.settings.pendingOfflineNotes)) {
+            const idx = this.settings.pendingOfflineNotes.indexOf(oldPath);
+            if (idx !== -1) {
+              this.settings.pendingOfflineNotes[idx] = file.path;
+              changed = true;
+            }
+          }
         }
+
         if (changed) {
           await this.saveSettings();
         }
@@ -1852,13 +1931,35 @@ class MyAnkiSyncPlugin extends obsidian.Plugin {
     return new AnkiConnectClient(
       this.settings,
       async (url, bodyStr) => {
-        const response = await obsidian.requestUrl({
-          url,
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: bodyStr
+        const timeoutMs = 15000;
+        let timerId = null;
+        const timeoutPromise = new Promise((_, reject) => {
+          timerId = setTimeout(() => {
+            reject(
+              new Error(
+                t(
+                  "Zeitüberschreitung nach 15 Sekunden",
+                  "Request timed out after 15 seconds"
+                )
+              )
+            );
+          }, timeoutMs);
         });
-        return response.json;
+
+        try {
+          const response = await Promise.race([
+            obsidian.requestUrl({
+              url,
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: bodyStr
+            }),
+            timeoutPromise
+          ]);
+          return response.json;
+        } finally {
+          if (timerId !== null) clearTimeout(timerId);
+        }
       },
       this.isMobile()
     );
@@ -1886,6 +1987,8 @@ class MyAnkiSyncPlugin extends obsidian.Plugin {
       });
       return;
     }
+
+    cardWrap.dataset.imageRef = parsed.imageRef;
 
     const uniqueIds = new Set(parsed.rects.map((r) => r.clozeNum)).size;
     const bar = cardWrap.createDiv({ cls: "my-anki-io-embed-bar" });
@@ -1990,7 +2093,12 @@ class MyAnkiSyncPlugin extends obsidian.Plugin {
     const content = await this.app.vault.read(file);
     const items = findImagesAndOcclusionsInNote(content);
 
-    const refClean = String(clickedImageRef || "").trim().toLowerCase();
+    const refClean = safeDecodeURIComponent(String(clickedImageRef || "").trim())
+      .replace(/\\/g, "/")
+      .split("#")[0]
+      .split("?")[0]
+      .trim()
+      .toLowerCase();
     const refBase = refClean.split("/").pop();
 
     const matching = items.filter((it) => {
@@ -2002,7 +2110,7 @@ class MyAnkiSyncPlugin extends obsidian.Plugin {
     const targetItem =
       matching.find((it) => it.kind === preferKind) ||
       matching[matching.length - 1] ||
-      items[items.length - 1];
+      null;
 
     if (!targetItem) {
       new obsidian.Notice(
@@ -2026,7 +2134,13 @@ class MyAnkiSyncPlugin extends obsidian.Plugin {
     const targetItem =
       items.find(
         (it) => lineNumber >= it.startLine && lineNumber <= it.endLine
-      ) || items[items.length - 1];
+      ) ||
+      items.find(
+        (it) =>
+          Math.abs(lineNumber - it.startLine) <= 1 ||
+          Math.abs(lineNumber - it.endLine) <= 1
+      ) ||
+      null;
 
     if (!targetItem) {
       new obsidian.Notice(
@@ -2092,7 +2206,13 @@ class MyAnkiSyncPlugin extends obsidian.Plugin {
   }
 
   findVaultMediaFile(mediaRef, sourceNotePath = "") {
-    const cleanRef = String(mediaRef || "").trim();
+    const rawRef = String(mediaRef || "").trim();
+    if (!rawRef) return null;
+    const cleanRef = safeDecodeURIComponent(rawRef)
+      .replace(/\\/g, "/")
+      .split("#")[0]
+      .split("?")[0]
+      .trim();
     if (!cleanRef) return null;
 
     let targetFile = this.app.metadataCache.getFirstLinkpathDest(
@@ -2193,11 +2313,61 @@ class MyAnkiSyncPlugin extends obsidian.Plugin {
     }
   }
 
+  async safeWriteUpdatedNoteContent(file, expectedOriginalContent, newContent) {
+    if (typeof this.app.vault.process === "function") {
+      await this.app.vault.process(file, (latestContent) => {
+        if (latestContent !== expectedOriginalContent) {
+          console.warn(
+            `[my-anki-sync] Skipped updating ${file.path} because it changed during sync.`
+          );
+          return latestContent;
+        }
+        return newContent;
+      });
+      return;
+    }
+    const currentContent = await this.app.vault.read(file);
+    if (currentContent === expectedOriginalContent) {
+      await this.app.vault.modify(file, newContent);
+    } else {
+      console.warn(
+        `[my-anki-sync] Skipped updating ${file.path} because it changed during sync.`
+      );
+    }
+  }
+
+  async collectGlobalActiveAnkiIds(markdownFiles = null) {
+    const files = markdownFiles || this.app.vault.getMarkdownFiles();
+    const globalActiveAnkiIds = new Set();
+    const commentScanRegex = /<!--\s*anki:(\d+)\s*-->/gi;
+    for (const mdFile of files) {
+      const raw = await this.app.vault.read(mdFile);
+      commentScanRegex.lastIndex = 0;
+      let m;
+      while ((m = commentScanRegex.exec(raw)) !== null) {
+        globalActiveAnkiIds.add(Number(m[1]));
+      }
+    }
+    return globalActiveAnkiIds;
+  }
+
   async syncSingleNote(file, forceScan = false) {
+    if (this.isSyncing) {
+      new obsidian.Notice(
+        t("Synchronisation läuft bereits...", "Sync is already running...")
+      );
+      return;
+    }
+    this.isSyncing = true;
     try {
       this.updateStatusBar(t("Anki Sync läuft...", "Anki Sync running..."));
       const client = this.createAnkiClient();
       await client.ensureModels();
+
+      const otherFiles = this.app.vault
+        .getMarkdownFiles()
+        .filter((f) => f.path !== file.path);
+      const globalActiveAnkiIds = await this.collectGlobalActiveAnkiIds(otherFiles);
 
       const content = await this.app.vault.read(file);
       const stats = await syncNoteWithAnki({
@@ -2207,9 +2377,10 @@ class MyAnkiSyncPlugin extends obsidian.Plugin {
         settings: this.settings,
         client,
         forceScan,
+        globalActiveAnkiIds,
         resolveMediaBase64: (ref, path) => this.resolveMediaBase64(ref, path),
         writeUpdatedNoteContent: async (newContent) => {
-          await this.app.vault.modify(file, newContent);
+          await this.safeWriteUpdatedNoteContent(file, content, newContent);
         }
       });
 
@@ -2238,19 +2409,33 @@ class MyAnkiSyncPlugin extends obsidian.Plugin {
         );
       }
     } catch (err) {
-      this.updateStatusBar();
       await this.handleMobileOrOfflineFallback(file, err);
+    } finally {
+      this.isSyncing = false;
+      this.updateStatusBar();
     }
   }
 
   async syncAllNotes() {
+    if (this.isSyncing) {
+      new obsidian.Notice(
+        t("Synchronisation läuft bereits...", "Sync is already running...")
+      );
+      return;
+    }
+    this.isSyncing = true;
+    let progressMade = false;
+    const pendingSet = new Set(this.settings.pendingOfflineNotes || []);
     try {
       this.updateStatusBar(t("Anki Sync läuft...", "Anki Sync running..."));
       const client = this.createAnkiClient();
       await client.ensureModels();
 
       const markdownFiles = this.app.vault.getMarkdownFiles();
-      const pendingSet = new Set(this.settings.pendingOfflineNotes || []);
+
+      // Collect all <!--anki:ID--> references across the vault first so moving a card
+      // between notes never triggers premature deletion regardless of file sync order.
+      const globalActiveAnkiIds = await this.collectGlobalActiveAnkiIds(markdownFiles);
 
       let totalCreated = 0;
       let totalUpdated = 0;
@@ -2269,13 +2454,15 @@ class MyAnkiSyncPlugin extends obsidian.Plugin {
           settings: this.settings,
           client,
           forceScan: forceThis,
+          globalActiveAnkiIds,
           resolveMediaBase64: (ref, path) => this.resolveMediaBase64(ref, path),
           writeUpdatedNoteContent: async (newContent) => {
-            await this.app.vault.modify(file, newContent);
+            await this.safeWriteUpdatedNoteContent(file, content, newContent);
           }
         });
 
         if (!stats.skipped) {
+          progressMade = true;
           scannedNotes++;
           totalCreated += stats.created;
           totalUpdated += stats.updated;
@@ -2283,9 +2470,13 @@ class MyAnkiSyncPlugin extends obsidian.Plugin {
           totalUnchanged += stats.unchanged;
           allErrors.push(...stats.errors);
         }
+
+        if (stats.errors.length === 0) {
+          pendingSet.delete(file.path);
+        }
       }
 
-      this.settings.pendingOfflineNotes = [];
+      this.settings.pendingOfflineNotes = Array.from(pendingSet);
       await this.saveSettings();
 
       if (allErrors.length > 0) {
@@ -2308,7 +2499,12 @@ class MyAnkiSyncPlugin extends obsidian.Plugin {
         );
       }
     } catch (err) {
-      this.updateStatusBar();
+      if (progressMade) {
+        try {
+          this.settings.pendingOfflineNotes = Array.from(pendingSet);
+          await this.saveSettings();
+        } catch (_) {}
+      }
       new obsidian.Notice(
         t(
           `Anki nicht erreichbar (${err.message}). Auf dem Tablet erstellte Karten werden beim nächsten erreichbaren Sync automatisch übertragen.`,
@@ -2316,6 +2512,9 @@ class MyAnkiSyncPlugin extends obsidian.Plugin {
         ),
         7000
       );
+    } finally {
+      this.isSyncing = false;
+      this.updateStatusBar();
     }
   }
 }

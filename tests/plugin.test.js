@@ -2,7 +2,7 @@ const test = require("node:test");
 const assert = require("node:assert/strict");
 
 const { DEFAULT_SETTINGS } = require("../src/settings");
-const { resolveDeckName } = require("../src/deckResolver");
+const { resolveDeckName, normalizeDeckString } = require("../src/deckResolver");
 const {
   parseNote,
   parseOcclusionBlock,
@@ -157,12 +157,12 @@ test("Mobile & Homeserver Sync: resolves IP address and AnkiMobile URL scheme", 
   assert.match(iPadUrl, /deck=Verteilte-Systeme\+1/);
 });
 
-test("Spaced Repetition Coexistence: handles both <!--SR:...--> and <!--anki:...--> in any order without duplicating cards", () => {
+test("Inline Comment Checking: only checks the first line immediately after a card and ignores <!--SR:...--> comments", () => {
   const settings = cloneSettings();
   const content = `#anki
 deck: 3. Semester / Verteilte-Systeme 1
 
-Analogie Transparenz: ::: Wie ein Fenster
+Frage 1 ::: Antwort 1
 <!--SR:!fsrs,2026-11-11T23:00:04.586Z,0,1.2931,5.11217071,1,1,0,0,2026-11-11T22:54:04.586Z!2000-01-01,1,250-->
 <!--anki:1794437661084-->
 
@@ -171,12 +171,22 @@ Mehrzeilige Karte
 Antwort hier
 <!--anki:1794437661032-->
 <!--SR:!2026-11-12,4,250-->
+
+Lückentext mit ==Lücke== und <!--SR:!2026-11-12,4,250-->
+<!--anki:1794437661099-->
 `;
 
   const parsed = parseNote(content, "Test.md", settings);
-  assert.equal(parsed.cards.length, 2);
-  assert.equal(parsed.cards[0].ankiId, 1794437661084);
+  assert.equal(parsed.cards.length, 3);
+  // <!--anki:...--> is on the 2nd line after card 1, so it must NOT be attached
+  assert.equal(parsed.cards[0].ankiId, null);
+  assert.equal(parsed.cards[0].idCommentLine, null);
+  // <!--anki:...--> is on the 1st line immediately after card 2, so it IS attached
   assert.equal(parsed.cards[1].ankiId, 1794437661032);
+  assert.equal(parsed.cards[1].idCommentLine, 10);
+  // <!--SR:...--> is NOT stripped from card text anymore, and 1st line <!--anki:...--> IS attached
+  assert.match(parsed.cards[2].front, /<!--SR:!2026-11-12,4,250-->/);
+  assert.equal(parsed.cards[2].ankiId, 1794437661099);
 });
 
 test("Formatter: lowercases image filenames for Linux Anki media compatibility", () => {
@@ -191,4 +201,563 @@ SELECT * FROM users WHERE age > 18;
   assert.deepEqual(res.mediaRefs, ["Pasted image 20261111235852.png"]);
   assert.match(res.html, /<img src="pasted image 20261111235852\.png" width="400">/);
   assert.match(res.html, /<ul><li>Punkt 1<\/li><li>Punkt 2<\/li><\/ul>/);
+});
+
+test("Parser Resilience: unclosed code fences, unclosed math blocks, unclosed YAML, unmatched backticks, and LaTeX braces in clozes", () => {
+  const settings = cloneSettings();
+
+  const unclosedFenceNote = `---
+#anki
+deck: Uni / Informatik
+
+\`\`\`python
+print("forgot to close fence")
+
+Frage nach offenem Codeblock :: Antwort bleibt erhalten
+
+$$
+x^2 + y^2 = z^2
+
+Frage nach offenem Mathblock :: Antwort 2 bleibt erhalten
+
+Was ist \` (Backtick) :: Ein Zeichen
+
+Potenz: {{$2^{10}$}} und Bruch: {{\\frac{1}{2}}}
+`;
+
+  const parsed = parseNote(unclosedFenceNote, "Resilienz.md", settings);
+  assert.equal(parsed.eligible, true);
+  assert.equal(parsed.deckName, "Uni::Informatik");
+  assert.equal(parsed.cards.length, 4);
+  assert.equal(parsed.cards[0].front, "Frage nach offenem Codeblock");
+  assert.equal(parsed.cards[1].front, "Frage nach offenem Mathblock");
+  assert.equal(parsed.cards[2].front, "Was ist ` (Backtick)");
+  assert.equal(parsed.cards[2].back, "Ein Zeichen");
+  assert.match(parsed.cards[3].front, /\{\{c1::\$2\^\{10\}\$\}\}/);
+  assert.match(parsed.cards[3].front, /\{\{c2::\\frac\{1\}\{2\}\}\}/);
+});
+
+function createMockClient(initialNotes = {}, overrides = {}) {
+  let nextId = 9000;
+  const notes = new Map();
+  for (const [idStr, note] of Object.entries(initialNotes)) {
+    notes.set(Number(idStr), JSON.parse(JSON.stringify(note)));
+  }
+  const calls = [];
+
+  const client = {
+    calls,
+    notes,
+    async createDeck(deck) {
+      calls.push({ action: "createDeck", deck });
+      return 1;
+    },
+    async notesInfo(ids) {
+      calls.push({ action: "notesInfo", ids });
+      if (overrides.notesInfo) return overrides.notesInfo(ids);
+      return ids.map((id) => notes.get(Number(id)) || {});
+    },
+    async addNote(note) {
+      calls.push({ action: "addNote", note });
+      if (overrides.addNote) return overrides.addNote(note);
+      const id = nextId++;
+      notes.set(id, {
+        noteId: id,
+        modelName: note.modelName,
+        tags: note.tags || [],
+        cards: [id * 10],
+        fields: Object.fromEntries(
+          Object.entries(note.fields).map(([k, v]) => [k, { value: v }])
+        )
+      });
+      return id;
+    },
+    async updateNoteFields(id, fields) {
+      calls.push({ action: "updateNoteFields", id, fields });
+      if (overrides.updateNoteFields) return overrides.updateNoteFields(id, fields);
+      const existing = notes.get(Number(id));
+      if (existing) {
+        for (const [k, v] of Object.entries(fields)) {
+          existing.fields[k] = { value: v };
+        }
+      }
+      return null;
+    },
+    async deleteNotes(ids) {
+      calls.push({ action: "deleteNotes", ids });
+      if (overrides.deleteNotes) return overrides.deleteNotes(ids);
+      for (const id of ids) {
+        notes.delete(Number(id));
+      }
+      return null;
+    },
+    async addTags(ids, tags) {
+      calls.push({ action: "addTags", ids, tags });
+      if (overrides.addTags) return overrides.addTags(ids, tags);
+      return null;
+    },
+    async changeDeck(cards, deck) {
+      calls.push({ action: "changeDeck", cards, deck });
+      if (overrides.changeDeck) return overrides.changeDeck(cards, deck);
+      return null;
+    },
+    async storeMediaFile(filename, data) {
+      calls.push({ action: "storeMediaFile", filename });
+      return filename;
+    }
+  };
+
+  return client;
+}
+
+test("Sync Safety: failed notesInfo or failed updateNoteFields never deletes existing cards", async () => {
+  const settings = cloneSettings({ idStorageMode: "comment", deleteOrphanedCards: true });
+  settings.internalCardState["Note.md"] = {
+    card_0: {
+      ankiId: 1001,
+      deckName: "Default",
+      modelName: "My-Anki Basic",
+      type: "basic",
+      hash: "h1",
+      front: "F1",
+      back: "A1",
+      cardIndex: 0
+    }
+  };
+
+  const content = `#anki\nF1 :: A1 neu\n<!--anki:1001-->\n`;
+
+  const failingInfoClient = createMockClient(
+    {},
+    {
+      notesInfo: async () => {
+        throw new Error("AnkiConnect timeout");
+      }
+    }
+  );
+  await assert.rejects(
+    () =>
+      syncNoteWithAnki({
+        notePath: "Note.md",
+        content,
+        vaultName: "Vault",
+        settings,
+        client: failingInfoClient
+      }),
+    /AnkiConnect timeout/
+  );
+  assert.equal(
+    failingInfoClient.calls.some((c) => c.action === "deleteNotes" || c.action === "addNote"),
+    false
+  );
+
+  const failingUpdateClient = createMockClient(
+    {
+      1001: {
+        noteId: 1001,
+        modelName: "My-Anki Basic",
+        tags: ["obsidian"],
+        cards: [10010],
+        fields: { Front: { value: "F1" }, Back: { value: "A1" }, Context: { value: "" }, Source: { value: "" } }
+      }
+    },
+    {
+      updateNoteFields: async () => {
+        throw new Error("Update failed");
+      }
+    }
+  );
+  const stats = await syncNoteWithAnki({
+    notePath: "Note.md",
+    content,
+    vaultName: "Vault",
+    settings,
+    client: failingUpdateClient
+  });
+  assert.equal(stats.errors.length, 1);
+  assert.equal(failingUpdateClient.calls.some((c) => c.action === "deleteNotes"), false);
+  assert.equal(Object.values(settings.internalCardState["Note.md"])[0].ankiId, 1001);
+});
+
+test("Sync Safety: card with temporary syntax typo whose <!--anki:ID--> comment remains is NOT deleted", async () => {
+  const settings = cloneSettings({ idStorageMode: "comment", deleteOrphanedCards: true });
+  settings.internalCardState["Note.md"] = {
+    card_0: {
+      ankiId: 2001,
+      deckName: "Default",
+      modelName: "My-Anki Basic",
+      type: "basic",
+      hash: "h1",
+      front: "Frage",
+      back: "Antwort",
+      cardIndex: 0
+    }
+  };
+
+  // User accidentally wrote `:` instead of `::`, so parser sees 0 cards,
+  // but `<!--anki:2001-->` is still present in the note.
+  const typoContent = `#anki\nFrage : Antwort\n<!--anki:2001-->\n`;
+  const client = createMockClient({
+    2001: {
+      noteId: 2001,
+      modelName: "My-Anki Basic",
+      tags: ["obsidian"],
+      cards: [20010],
+      fields: { Front: { value: "Frage" }, Back: { value: "Antwort" }, Context: { value: "" }, Source: { value: "" } }
+    }
+  });
+
+  const stats = await syncNoteWithAnki({
+    notePath: "Note.md",
+    content: typoContent,
+    vaultName: "Vault",
+    settings,
+    client
+  });
+
+  assert.equal(stats.deleted, 0);
+  assert.equal(client.calls.some((c) => c.action === "deleteNotes"), false);
+  assert.equal(client.notes.has(2001), true);
+  assert.equal(Object.values(settings.internalCardState["Note.md"])[0].ankiId, 2001);
+});
+
+test("Sync Safety: copy-pasting a card with duplicate <!--anki:ID--> keeps original ID and creates new ID for copy", async () => {
+  const settings = cloneSettings({ idStorageMode: "comment", deleteOrphanedCards: true });
+  settings.internalCardState["Note.md"] = {
+    card_0: {
+      ankiId: 3001,
+      deckName: "Default",
+      modelName: "My-Anki Basic",
+      type: "basic",
+      hash: "other",
+      front: "Original",
+      back: "Antwort 1",
+      cardIndex: 0
+    }
+  };
+
+  const content = `#anki
+Original :: Antwort 1
+<!--anki:3001-->
+
+Kopie :: Antwort 2
+<!--anki:3001-->
+`;
+
+  const client = createMockClient({
+    3001: {
+      noteId: 3001,
+      modelName: "My-Anki Basic",
+      tags: ["obsidian"],
+      cards: [30010],
+      fields: { Front: { value: "Original" }, Back: { value: "Antwort 1" }, Context: { value: "" }, Source: { value: "" } }
+    }
+  });
+
+  let writtenContent = content;
+  const stats = await syncNoteWithAnki({
+    notePath: "Note.md",
+    content,
+    vaultName: "Vault",
+    settings,
+    client,
+    writeUpdatedNoteContent: async (newContent) => {
+      writtenContent = newContent;
+    }
+  });
+
+  assert.equal(stats.created, 1);
+  assert.equal(stats.deleted, 0);
+  assert.match(writtenContent, /Original :: Antwort 1\n<!--anki:3001-->/);
+  assert.match(writtenContent, /Kopie :: Antwort 2\n<!--anki:9000-->/);
+});
+
+test("Sync Safety: inserting a card at top AND editing an existing card's answer in internal mode updates instead of deleting", async () => {
+  const settings = cloneSettings({ idStorageMode: "internal", deleteOrphanedCards: true });
+
+  const initialContent = `#anki
+Bestehende Frage :: Alte Antwort
+`;
+  const client = createMockClient();
+
+  await syncNoteWithAnki({
+    notePath: "Note.md",
+    content: initialContent,
+    vaultName: "Vault",
+    settings,
+    client
+  });
+
+  const existingId = Object.values(settings.internalCardState["Note.md"])[0].ankiId;
+  assert.equal(existingId, 9000);
+
+  const editedContent = `#anki
+Neue Frage oben :: Neue Antwort oben
+
+Bestehende Frage :: Bearbeitete Antwort
+`;
+
+  const stats = await syncNoteWithAnki({
+    notePath: "Note.md",
+    content: editedContent,
+    vaultName: "Vault",
+    settings,
+    client
+  });
+
+  assert.equal(stats.created, 1);
+  assert.equal(stats.updated, 1);
+  assert.equal(stats.deleted, 0);
+  assert.equal(client.calls.some((c) => c.action === "deleteNotes"), false);
+  assert.equal(client.notes.get(9000).fields.Back.value, "Bearbeitete Antwort");
+});
+
+test("Sync Safety: changing card type creates the new note BEFORE deleting the old note (no loss if addNote fails)", async () => {
+  const settings = cloneSettings({ idStorageMode: "comment", deleteOrphanedCards: true });
+  const content = `#anki
+Frage ::: Antwort
+<!--anki:4001-->
+`;
+
+  // 1. If addNote fails, old note 4001 MUST NOT be deleted
+  const failAddClient = createMockClient(
+    {
+      4001: {
+        noteId: 4001,
+        modelName: "My-Anki Basic",
+        tags: ["obsidian"],
+        cards: [40010],
+        fields: { Front: { value: "Frage" }, Back: { value: "Antwort" }, Context: { value: "" }, Source: { value: "" } }
+      }
+    },
+    {
+      addNote: async () => {
+        throw new Error("addNote failed");
+      }
+    }
+  );
+  const failStats = await syncNoteWithAnki({
+    notePath: "Note.md",
+    content,
+    vaultName: "Vault",
+    settings,
+    client: failAddClient
+  });
+  assert.equal(failStats.errors.length, 1);
+  assert.equal(failAddClient.notes.has(4001), true);
+  assert.equal(failAddClient.calls.some((c) => c.action === "deleteNotes"), false);
+
+  // 2. When addNote succeeds, addNote is called BEFORE deleteNotes
+  const okClient = createMockClient({
+    4001: {
+      noteId: 4001,
+      modelName: "My-Anki Basic",
+      tags: ["obsidian"],
+      cards: [40010],
+      fields: { Front: { value: "Frage" }, Back: { value: "Antwort" }, Context: { value: "" }, Source: { value: "" } }
+    }
+  });
+  const okStats = await syncNoteWithAnki({
+    notePath: "Note.md",
+    content,
+    vaultName: "Vault",
+    settings,
+    client: okClient
+  });
+  assert.equal(okStats.updated, 1);
+  const addIdx = okClient.calls.findIndex((c) => c.action === "addNote");
+  const delIdx = okClient.calls.findIndex((c) => c.action === "deleteNotes");
+  assert.ok(addIdx >= 0 && delIdx > addIdx);
+  assert.equal(okClient.notes.has(4001), false);
+});
+
+test("Sync Safety: moving a card between notes does not delete it when globalActiveAnkiIds is provided", async () => {
+  const settings = cloneSettings({ idStorageMode: "comment", deleteOrphanedCards: true });
+  settings.internalCardState["NoteA.md"] = {
+    card_0: {
+      ankiId: 5001,
+      deckName: "Default",
+      modelName: "My-Anki Basic",
+      type: "basic",
+      hash: "h5001",
+      front: "Verschobene Frage",
+      back: "Antwort",
+      cardIndex: 0
+    }
+  };
+
+  const client = createMockClient({
+    5001: {
+      noteId: 5001,
+      modelName: "My-Anki Basic",
+      tags: ["obsidian"],
+      cards: [50010],
+      fields: {
+        Front: { value: "Verschobene Frage" },
+        Back: { value: "Antwort" },
+        Context: { value: "" },
+        Source: { value: "" }
+      }
+    }
+  });
+
+  // NoteA no longer has the card, but NoteB contains <!--anki:5001-->
+  const stats = await syncNoteWithAnki({
+    notePath: "NoteA.md",
+    content: "#anki\nKeine Karten mehr hier\n",
+    vaultName: "Vault",
+    settings,
+    client,
+    globalActiveAnkiIds: new Set([5001])
+  });
+
+  assert.equal(stats.deleted, 0);
+  assert.equal(client.notes.has(5001), true);
+  assert.equal(client.calls.some((c) => c.action === "deleteNotes"), false);
+});
+
+test("Formatter & DeckResolver Resilience: safe URI decoding, multi-line cloze with colons, comment stripping in deck", () => {
+  const settings = cloneSettings();
+
+  assert.equal(
+    normalizeDeckString('"Uni" / "Verteilte Systeme" <!-- kommentar -->'),
+    "Uni::Verteilte Systeme"
+  );
+
+  const fmt = formatMarkdownForAnki(
+    "![Bild](100%_chart.png) und {{c1::Zeile 1\nstd::vector\nZeile 3}} sowie ``a ` b``"
+  );
+  assert.deepEqual(fmt.mediaRefs, ["100%_chart.png"]);
+  assert.match(fmt.html, /<img src="100%_chart\.png" alt="Bild">/);
+  assert.match(fmt.html, /\{\{c1::Zeile 1<br>std::vector<br>Zeile 3\}\}/);
+  assert.match(fmt.html, /<code class="my-anki-inline-code">a ` b<\/code>/);
+
+  const multiTagNote = `#anki
+Zeile 1
+#anki Zeile 2
+?
+Antwort`;
+  const parsed = parseNote(multiTagNote, "Newline.md", settings);
+  assert.equal(parsed.cards.length, 1);
+  assert.match(parsed.cards[0].front, /Zeile 1\n\s*Zeile 2/);
+});
+
+test("Sync Safety: replaced Anki IDs are never resurrected or double-deleted", async () => {
+  // 1. Model change (Basic -> Reversed) when prevEntries already tracks old ID 6001
+  const settingsModelChange = cloneSettings({ idStorageMode: "comment", deleteOrphanedCards: true });
+  settingsModelChange.internalCardState["Note.md"] = {
+    card_0: {
+      ankiId: 6001,
+      deckName: "Default",
+      modelName: "My-Anki Basic",
+      type: "basic",
+      hash: "h6001",
+      front: "Frage",
+      back: "Antwort",
+      cardIndex: 0
+    }
+  };
+  const contentModelChange = `#anki\nFrage ::: Antwort\n<!--anki:6001-->\n`;
+  const clientModelChange = createMockClient({
+    6001: {
+      noteId: 6001,
+      modelName: "My-Anki Basic",
+      tags: ["obsidian"],
+      cards: [60010],
+      fields: { Front: { value: "Frage" }, Back: { value: "Antwort" }, Context: { value: "" }, Source: { value: "" } }
+    }
+  });
+
+  let writtenModelChange = "";
+  const stats1 = await syncNoteWithAnki({
+    notePath: "Note.md",
+    content: contentModelChange,
+    vaultName: "Vault",
+    settings: settingsModelChange,
+    client: clientModelChange,
+    writeUpdatedNoteContent: async (newContent) => {
+      writtenModelChange = newContent;
+    }
+  });
+
+  assert.equal(stats1.updated, 1);
+  assert.equal(stats1.deleted, 0);
+  const delCalls1 = clientModelChange.calls.filter((c) => c.action === "deleteNotes");
+  assert.equal(delCalls1.length, 1);
+  assert.deepEqual(delCalls1[0].ids, [6001]);
+  assert.equal(Object.keys(settingsModelChange.internalCardState["Note.md"]).length, 1);
+  assert.equal(Object.values(settingsModelChange.internalCardState["Note.md"])[0].ankiId, 9000);
+  assert.equal(writtenModelChange, "#anki\nFrage ::: Antwort\n<!--anki:9000-->\n");
+
+  // 2. Card deleted manually in Anki (!existingInfo) gets recreated without deleteNotes or preserved_OLD_ID
+  const settingsMissing = cloneSettings({ idStorageMode: "comment", deleteOrphanedCards: true });
+  settingsMissing.internalCardState["Note.md"] = {
+    card_0: {
+      ankiId: 7001,
+      deckName: "Default",
+      modelName: "My-Anki Basic",
+      type: "basic",
+      hash: "h7001",
+      front: "Frage",
+      back: "Antwort",
+      cardIndex: 0
+    }
+  };
+  const contentMissing = `#anki\nFrage :: Antwort <!--anki:7001-->\n`;
+  const clientMissing = createMockClient({}); // 7001 does not exist in Anki
+
+  let writtenMissing = "";
+  const stats2 = await syncNoteWithAnki({
+    notePath: "Note.md",
+    content: contentMissing,
+    vaultName: "Vault",
+    settings: settingsMissing,
+    client: clientMissing,
+    writeUpdatedNoteContent: async (newContent) => {
+      writtenMissing = newContent;
+    }
+  });
+
+  assert.equal(stats2.created, 1);
+  assert.equal(stats2.deleted, 0);
+  assert.equal(clientMissing.calls.some((c) => c.action === "deleteNotes"), false);
+  assert.equal(Object.keys(settingsMissing.internalCardState["Note.md"]).length, 1);
+  assert.equal(Object.values(settingsMissing.internalCardState["Note.md"])[0].ankiId, 9000);
+  // Same-line comment is updated in place without duplicating on next line
+  assert.equal(writtenMissing, "#anki\nFrage :: Antwort <!--anki:9000-->\n");
+});
+
+test("Parser & Media Safety: invalid empty single-line card skips comment consumption and renamed audio avoids double prefix", async () => {
+  const settings = cloneSettings({ idStorageMode: "comment" });
+  const content = `#anki
+Unvollständig :: <!--anki:8001-->
+<!--anki:8002-->
+`;
+  const parsed = parseNote(content, "EmptyBack.md", settings);
+  assert.equal(parsed.cards.length, 0);
+
+  // Media rename ([sound:tone.mp3] -> [sound:_tone.mp3]) must not become [sound:__tone.mp3]
+  const soundClient = {
+    async createDeck() { return 1; },
+    async notesInfo() { return []; },
+    async addNote(note) {
+      soundClient.lastAdded = note;
+      return 9100;
+    },
+    async storeMediaFile() {
+      return "_tone.mp3";
+    }
+  };
+
+  const soundContent = `#anki\nHörprobe :: ![[tone.mp3]]\n`;
+  await syncNoteWithAnki({
+    notePath: "Audio.md",
+    content: soundContent,
+    vaultName: "Vault",
+    settings: cloneSettings({ idStorageMode: "internal" }),
+    client: soundClient,
+    resolveMediaBase64: async () => ({ filename: "tone.mp3", base64: "AAAA" })
+  });
+
+  assert.equal(soundClient.lastAdded.fields.Back, "[sound:_tone.mp3]");
 });

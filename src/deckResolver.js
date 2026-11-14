@@ -26,13 +26,14 @@ function normalizeTag(tag) {
  */
 function normalizeDeckString(rawDeck, prefixParts = []) {
   const cleaned = String(rawDeck || "")
+    .replace(/<!--[\s\S]*?-->/g, "")
     .trim()
     .replace(/^["']|["']$/g, "");
   if (!cleaned) return "";
 
   const parts = cleaned
     .split(/::|\s*->\s*|\s*\/\s*|\s*>\s*/)
-    .map((s) => s.trim())
+    .map((s) => s.trim().replace(/^["']|["']$/g, "").trim())
     .filter(Boolean);
 
   return [...prefixParts, ...parts].join("::");

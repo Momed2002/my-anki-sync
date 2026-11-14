@@ -19,6 +19,19 @@ function escapeHtml(str) {
 }
 
 /**
+ * Safely decode URI components without throwing on literal '%' characters.
+ * @param {string} str
+ * @returns {string}
+ */
+function safeDecodeURIComponent(str) {
+  try {
+    return decodeURIComponent(str);
+  } catch (_) {
+    return str;
+  }
+}
+
+/**
  * Convert a Markdown string into Anki-compatible HTML while extracting media references.
  *
  * @param {string} markdown
@@ -56,8 +69,8 @@ function formatMarkdownForAnki(markdown) {
     }
   );
 
-  // 2. Protect Inline Code (`...`)
-  text = text.replace(/`([^`\n]+)`/g, (_, code) => {
+  // 2. Protect Inline Code (`...` and ``...``)
+  text = text.replace(/(`+)([^\n]*?[^`\n])\1(?!`)/g, (_, _ticks, code) => {
     return putPlaceholder(`<code class="my-anki-inline-code">${escapeHtml(code)}</code>`);
   });
 
@@ -73,7 +86,7 @@ function formatMarkdownForAnki(markdown) {
 
   // 5. Extract Obsidian Wiki Media Embeds: ![[image.png]] or ![[folder/image.png|300]]
   text = text.replace(/!\[\[([^\]|]+)(?:\|([^\]]+))?\]\]/g, (_, rawTarget, sizeSpec) => {
-    const cleanTarget = rawTarget.trim();
+    const cleanTarget = rawTarget.trim().replace(/\\/g, "/").split("#")[0].trim();
     // AnkiConnect normalizes stored media filenames to lowercase on Linux
     const fileName = cleanTarget.split("/").pop().toLowerCase();
     mediaRefs.push(cleanTarget);
@@ -103,9 +116,10 @@ function formatMarkdownForAnki(markdown) {
         `<img src="${escapeHtml(cleanUrl)}" alt="${escapeHtml(alt)}">`
       );
     }
-    const decoded = decodeURIComponent(cleanUrl);
-    const fileName = decoded.split("/").pop().toLowerCase();
-    mediaRefs.push(decoded);
+    const decoded = safeDecodeURIComponent(cleanUrl).replace(/\\/g, "/");
+    const cleanPath = decoded.split("#")[0].split("?")[0].trim();
+    const fileName = cleanPath.split("/").pop().toLowerCase();
+    mediaRefs.push(cleanPath);
     return putPlaceholder(
       `<img src="${escapeHtml(fileName)}" alt="${escapeHtml(alt)}">`
     );
@@ -119,7 +133,7 @@ function formatMarkdownForAnki(markdown) {
   // 8. Temporarily protect Anki Cloze delimiters {{c1::...::...}} so their braces/colons stay intact
   // while still allowing inner markdown formatting!
   text = text.replace(
-    /\{\{c(\d+)::((?:(?!\}\})[\s\S])+?)(?:::([^}]+?))?\}\}/g,
+    /\{\{c(\d+)::([\s\S]+?)(?:::([^}\n:]+?))?\}\}(?!\})/g,
     (_, num, answer, hint) => {
       const openTok = putPlaceholder(`{{c${num}::`);
       const closeTok = putPlaceholder(hint ? `::${escapeHtml(hint)}}}` : `}}`);
