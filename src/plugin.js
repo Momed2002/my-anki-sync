@@ -10,6 +10,7 @@ const {
   parseOcclusionBlock,
   serializeOcclusionBlock,
   computeBlockLines,
+  extractCommentIdsFromContent,
   safeDecodeURIComponent,
   INLINE_DECK_DIRECTIVE_REGEX
 } = require("./parser");
@@ -715,11 +716,37 @@ class ImageOcclusionModal extends obsidian.Modal {
       const content = await this.app.vault.read(this.file);
       const lineEnding = content.includes("\r\n") ? "\r\n" : "\n";
       const lines = content.replace(/\r\n/g, "\n").split("\n");
-      const start = this.currentItem.startLine;
-      const end = this.currentItem.endLine;
+
+      const currentItems = findImagesAndOcclusionsInNote(content);
+      const sameKindAndRef = currentItems.filter(
+        (it) => it.kind === this.currentItem.kind && it.imageRef === this.currentItem.imageRef
+      );
+      sameKindAndRef.sort(
+        (a, b) =>
+          Math.abs(a.startLine - this.currentItem.startLine) -
+          Math.abs(b.startLine - this.currentItem.startLine)
+      );
+      const matchedItem =
+        sameKindAndRef[0] ||
+        currentItems.find((it) => it.imageRef === this.imageRef);
+
+      if (!matchedItem) {
+        new obsidian.Notice(
+          t(
+            "Zielbild oder Occlusion-Block wurde in der Notiz nicht mehr gefunden. Speichern abgebrochen, um Datenverlust zu vermeiden.",
+            "Target image or occlusion block was no longer found in the note. Save aborted to prevent data loss."
+          ),
+          7000
+        );
+        return;
+      }
+
+      this.currentItem = matchedItem;
+      const start = matchedItem.startLine;
+      const end = matchedItem.endLine;
 
       if (this.rects.length === 0) {
-        if (this.currentItem.kind === "occlusion-block") {
+        if (matchedItem.kind === "occlusion-block") {
           // Revert occlusion block back to normal image embed if all shapes were deleted
           let removeCount = end - start + 1;
           if (
@@ -1620,6 +1647,10 @@ class MyAnkiSettingTab extends obsidian.PluginSettingTab {
 class MyAnkiSyncPlugin extends obsidian.Plugin {
   async onload() {
     this.isSyncing = false;
+    this.lastContextMenuImage = null;
+    this.lastContextMenuOnOcclusionTime = 0;
+    this.origMenuShowAtMouseEvent = null;
+    this.origMenuShowAtPosition = null;
     await this.loadSettings();
 
     // Ribbon Icon: Sync all flashcards
@@ -1646,64 +1677,130 @@ class MyAnkiSyncPlugin extends obsidian.Plugin {
       }
     );
 
-    // 1. Direct Right-Click on any rendered image (`<img>` or `.image-embed`) in a note!
-    this.registerDomEvent(document, "contextmenu", (ev) => {
-      const target = ev.target;
-      if (!target || !(target instanceof HTMLElement)) return;
+    // 1. Capture-phase Right-Click detection on plain rendered images (`<img>` / `.image-embed`)
+    this.registerDomEvent(
+      document,
+      "contextmenu",
+      (ev) => {
+        this.lastContextMenuImage = null;
+        this.lastContextMenuOnOcclusionTime = 0;
 
-      // Ignore clicks inside our own modal
-      if (target.closest(".my-anki-io-modal")) return;
+        const target = ev.target;
+        if (!target || !(target instanceof HTMLElement)) return;
+        if (target.closest(".my-anki-io-modal")) return;
 
-      const occlusionCard = target.closest(".my-anki-io-embed-card");
-      const imgEmbed = target.closest(".internal-embed.image-embed, .image-embed");
-      const isImgTag = target.tagName === "IMG" && target.closest(".markdown-rendered, .cm-editor");
-
-      if (!imgEmbed && !isImgTag && !occlusionCard) return;
-
-      const activeFile = this.app.workspace.getActiveFile();
-      if (!activeFile || activeFile.extension !== "md") return;
-
-      // Extract image name/path from the clicked element
-      let clickedImageRef =
-        occlusionCard?.dataset?.imageRef ||
-        imgEmbed?.getAttribute("src") ||
-        "";
-
-      if (!clickedImageRef && target.tagName === "IMG") {
-        const rawSrc = target.getAttribute("src") || "";
-        const cleanUrl = safeDecodeURIComponent(rawSrc.split("?")[0].split("#")[0]);
-        if (cleanUrl && !cleanUrl.startsWith("data:")) {
-          clickedImageRef = cleanUrl.split("/").pop() || "";
+        if (target.closest(".my-anki-io-embed-card")) {
+          this.lastContextMenuOnOcclusionTime = Date.now();
+          return;
         }
+
+        const imgEmbed = target.closest(".internal-embed.image-embed, .image-embed");
+        const imgEl =
+          target.tagName === "IMG" ? target : imgEmbed?.querySelector("img") || null;
+        const isImgTag =
+          Boolean(imgEl) &&
+          Boolean(
+            imgEl.closest(
+              ".markdown-rendered, .cm-editor, .markdown-preview-view, .markdown-reading-view"
+            )
+          );
+
+        if (!imgEmbed && !isImgTag) return;
+
+        const activeFile = this.app.workspace.getActiveFile();
+        if (!activeFile || activeFile.extension !== "md") return;
+
+        let clickedImageRef = imgEmbed?.getAttribute("src") || "";
+
+        if (!clickedImageRef && imgEl) {
+          const rawSrc = imgEl.getAttribute("src") || "";
+          const cleanUrl = safeDecodeURIComponent(rawSrc.split("?")[0].split("#")[0]);
+          if (cleanUrl && !cleanUrl.startsWith("data:")) {
+            clickedImageRef = cleanUrl.split("/").pop() || "";
+          }
+        }
+
+        if (!clickedImageRef) {
+          clickedImageRef =
+            imgEmbed?.getAttribute("alt") ||
+            imgEl?.getAttribute("alt") ||
+            "";
+        }
+
+        if (!clickedImageRef) return;
+
+        this.lastContextMenuImage = {
+          file: activeFile,
+          imageRef: clickedImageRef,
+          preferKind: "image-line",
+          timestamp: Date.now(),
+          handled: false
+        };
+      },
+      true
+    );
+
+    // Ensure Obsidian's built-in image Menu also receives our item even if file-menu/editor-menu is skipped
+    if (obsidian.Menu && obsidian.Menu.prototype) {
+      const plugin = this;
+      this.origMenuShowAtMouseEvent = obsidian.Menu.prototype.showAtMouseEvent;
+      this.origMenuShowAtPosition = obsidian.Menu.prototype.showAtPosition;
+
+      const injectImageOcclusionIntoMenu = (menuInstance) => {
+        try {
+          const recentCtx = plugin.getRecentContextMenuImage();
+          if (
+            recentCtx &&
+            !recentCtx.handled &&
+            menuInstance &&
+            !menuInstance._myAnkiIoAdded
+          ) {
+            menuInstance._myAnkiIoAdded = true;
+            recentCtx.handled = true;
+            plugin.addImageOcclusionMenuItem(menuInstance, recentCtx.file, {
+              imageRef: recentCtx.imageRef,
+              preferKind: recentCtx.preferKind
+            });
+          }
+        } catch (_) {}
+      };
+
+      const wrapMenuShow = (origFn) =>
+        function (...args) {
+          injectImageOcclusionIntoMenu(this);
+          plugin.promoteImageOcclusionMenuItem(this);
+          const result = origFn.apply(this, args);
+          plugin.moveImageOcclusionMenuItemDomToTop(this);
+          return result;
+        };
+
+      if (typeof this.origMenuShowAtMouseEvent === "function") {
+        obsidian.Menu.prototype.showAtMouseEvent = wrapMenuShow(
+          this.origMenuShowAtMouseEvent
+        );
       }
 
-      if (!clickedImageRef) {
-        clickedImageRef =
-          imgEmbed?.getAttribute("alt") ||
-          target.getAttribute("alt") ||
-          "";
+      if (typeof this.origMenuShowAtPosition === "function") {
+        obsidian.Menu.prototype.showAtPosition = wrapMenuShow(
+          this.origMenuShowAtPosition
+        );
       }
+    }
 
-      if (!clickedImageRef) return;
+    // Bubble-phase fallback ONLY when neither file-menu/editor-menu nor Obsidian handled the click
+    this.registerDomEvent(document, "contextmenu", (ev) => {
+      const recentCtx = this.getRecentContextMenuImage();
+      if (!recentCtx || recentCtx.handled || ev.defaultPrevented) return;
 
+      recentCtx.handled = true;
       ev.preventDefault();
       ev.stopPropagation();
 
-      const preferKind = occlusionCard ? "occlusion-block" : "image-line";
-
       const menu = new obsidian.Menu();
-      menu.addItem((item) => {
-        item
-          .setTitle(
-            t(
-              "🎯 In Image Occlusion Karte umwandeln / bearbeiten",
-              "🎯 Convert to / edit Image Occlusion card"
-            )
-          )
-          .setIcon("image")
-          .onClick(() => {
-            this.openImageOcclusionForImageRef(activeFile, clickedImageRef, preferKind);
-          });
+      menu._myAnkiIoAdded = true;
+      this.addImageOcclusionMenuItem(menu, recentCtx.file, {
+        imageRef: recentCtx.imageRef,
+        preferKind: recentCtx.preferKind
       });
       menu.showAtMouseEvent(ev);
     });
@@ -1770,39 +1867,96 @@ class MyAnkiSyncPlugin extends obsidian.Plugin {
       })
     );
 
-    // 2. Editor Context Menu (if user right-clicks on a markdown image text line `![[...]]`)
+    // Prune stale offline queue paths when notes or folders are deleted
+    this.registerEvent(
+      this.app.vault.on("delete", async (file) => {
+        if (!file || !Array.isArray(this.settings.pendingOfflineNotes)) return;
+        const deletedPath = file.path;
+        let changed = false;
+        const nextPending = this.settings.pendingOfflineNotes.filter((p) => {
+          if (p === deletedPath || p.startsWith(`${deletedPath}/`)) {
+            changed = true;
+            return false;
+          }
+          return true;
+        });
+        if (changed) {
+          this.settings.pendingOfflineNotes = nextPending;
+          await this.saveSettings();
+        }
+      })
+    );
+
+    // 2. File Context Menu (adds Image Occlusion directly into Obsidian's standard image menu)
+    this.registerEvent(
+      this.app.workspace.on("file-menu", (menu, file, source, leaf) => {
+        if (
+          this.lastContextMenuOnOcclusionTime &&
+          Date.now() - this.lastContextMenuOnOcclusionTime < 1000
+        ) {
+          return;
+        }
+        if (!file) return;
+        const ext = String(file.extension || "").toLowerCase();
+        const isImageFile =
+          /^(png|jpe?g|gif|webp|svg|bmp)$/i.test(ext) ||
+          /\.(png|jpe?g|gif|webp|svg|bmp)$/i.test(file.name || "");
+        if (!isImageFile) return;
+
+        const isExplorer =
+          source === "file-explorer-context-menu" || source === "file-explorer";
+        const recentCtx = this.getRecentContextMenuImage();
+        if (isExplorer && !recentCtx) return;
+
+        const noteFile =
+          (leaf?.view?.file && leaf.view.file.extension === "md" && leaf.view.file) ||
+          recentCtx?.file ||
+          this.app.workspace.getActiveFile();
+        if (!noteFile || noteFile.extension !== "md") return;
+        if (menu._myAnkiIoAdded) return;
+
+        menu._myAnkiIoAdded = true;
+        if (recentCtx) {
+          recentCtx.handled = true;
+        }
+        this.addImageOcclusionMenuItem(menu, noteFile, {
+          imageRef: recentCtx?.imageRef || file.name,
+          preferKind: recentCtx?.preferKind || "image-line"
+        });
+      })
+    );
+
+    // 3. Editor Context Menu (if user right-clicks on a rendered image or markdown image text line)
     this.registerEvent(
       this.app.workspace.on("editor-menu", (menu, editor, view) => {
         if (!view?.file) return;
+        const isOnOcclusionCard =
+          this.lastContextMenuOnOcclusionTime &&
+          Date.now() - this.lastContextMenuOnOcclusionTime < 1000;
         const cursorLine = editor.getCursor().line;
         const lineText = editor.getLine(cursorLine) || "";
+        const isOcclusionImageLine = /^\s*(?:image|bild)\s*:/i.test(lineText);
         const hasImageOnLine =
-          /!\[\[[^\]]+\]\]/.test(lineText) || /!\[[^\]]*\]\([^)]+\)/.test(lineText);
+          !isOcclusionImageLine &&
+          (/!\[\[[^\]]+\]\]/.test(lineText) || /!\[[^\]]*\]\([^)]+\)/.test(lineText));
+        const recentCtx = this.getRecentContextMenuImage(view.file.path);
 
-        if (hasImageOnLine) {
-          menu.addItem((item) => {
-            item
-              .setTitle(
-                t(
-                  "🎯 Bild in Image Occlusion Karte umwandeln",
-                  "🎯 Convert image to Image Occlusion card"
-                )
-              )
-              .setIcon("image")
-              .onClick(() => {
-                this.openImageOcclusionAtLine(view.file, cursorLine);
-              });
-          });
+        if (!isOnOcclusionCard && (recentCtx || hasImageOnLine) && !menu._myAnkiIoAdded) {
+          menu._myAnkiIoAdded = true;
+          if (recentCtx) {
+            recentCtx.handled = true;
+            this.addImageOcclusionMenuItem(menu, view.file, {
+              imageRef: recentCtx.imageRef,
+              preferKind: recentCtx.preferKind
+            });
+          } else {
+            this.addImageOcclusionMenuItem(menu, view.file, { cursorLine });
+          }
         }
 
         menu.addItem((item) => {
           item
-            .setTitle(
-              t(
-                "My Anki: Deck / Kategorie für Notiz festlegen",
-                "My Anki: Set deck / category for note"
-              )
-            )
+            .setTitle(t("Anki-Deck festlegen", "Set Anki deck"))
             .setIcon("folder")
             .onClick(() => {
               this.openSetDeckModal(view.file);
@@ -1889,7 +2043,16 @@ class MyAnkiSyncPlugin extends obsidian.Plugin {
     this.addSettingTab(new MyAnkiSettingTab(this.app, this));
   }
 
-  onunload() {}
+  onunload() {
+    if (this.origMenuShowAtMouseEvent && obsidian.Menu && obsidian.Menu.prototype) {
+      obsidian.Menu.prototype.showAtMouseEvent = this.origMenuShowAtMouseEvent;
+      this.origMenuShowAtMouseEvent = null;
+    }
+    if (this.origMenuShowAtPosition && obsidian.Menu && obsidian.Menu.prototype) {
+      obsidian.Menu.prototype.showAtPosition = this.origMenuShowAtPosition;
+      this.origMenuShowAtPosition = null;
+    }
+  }
 
   isMobile() {
     return Boolean(obsidian.Platform && obsidian.Platform.isMobile);
@@ -2084,6 +2247,97 @@ class MyAnkiSyncPlugin extends obsidian.Plugin {
         b.toggleClass("is-revealed", allRevealed);
       }
     });
+  }
+
+  /**
+   * Return recently right-clicked image metadata captured during the current contextmenu event.
+   */
+  getRecentContextMenuImage(expectedFilePath = null) {
+    const info = this.lastContextMenuImage;
+    if (!info) return null;
+    if (Date.now() - info.timestamp > 1000) {
+      this.lastContextMenuImage = null;
+      return null;
+    }
+    if (expectedFilePath && info.file?.path !== expectedFilePath) {
+      return null;
+    }
+    return info;
+  }
+
+  /**
+   * Ensure the plugin's Image Occlusion MenuItem is ordered at the top of the menu.
+   */
+  promoteImageOcclusionMenuItem(menu) {
+    const item = menu?._myAnkiIoItem;
+    if (!item) return;
+
+    try {
+      if (typeof item.setSection === "function") {
+        item.setSection("my-anki-top");
+      } else {
+        item.section = "my-anki-top";
+      }
+
+      if (Array.isArray(menu.sections)) {
+        const sIdx = menu.sections.indexOf("my-anki-top");
+        if (sIdx > 0) {
+          menu.sections.splice(sIdx, 1);
+          menu.sections.unshift("my-anki-top");
+        } else if (sIdx === -1) {
+          menu.sections.unshift("my-anki-top");
+        }
+      }
+
+      if (Array.isArray(menu.items)) {
+        const iIdx = menu.items.indexOf(item);
+        if (iIdx > 0) {
+          menu.items.splice(iIdx, 1);
+          menu.items.unshift(item);
+        }
+      }
+    } catch (_) {}
+  }
+
+  /**
+   * Ensure the rendered DOM element of the Image Occlusion item sits first in its menu container.
+   */
+  moveImageOcclusionMenuItemDomToTop(menu) {
+    try {
+      const itemEl = menu?._myAnkiIoItem?.dom;
+      const parentEl = itemEl?.parentElement;
+      if (itemEl && parentEl && parentEl.firstElementChild !== itemEl) {
+        const prevEl = itemEl.previousElementSibling;
+        parentEl.insertBefore(itemEl, parentEl.firstElementChild);
+        if (
+          prevEl &&
+          prevEl.classList?.contains("menu-separator") &&
+          !prevEl.nextElementSibling
+        ) {
+          prevEl.remove();
+        }
+      }
+    } catch (_) {}
+  }
+
+  /**
+   * Prepend the Image Occlusion action item to an Obsidian Menu instance.
+   */
+  addImageOcclusionMenuItem(menu, file, { imageRef = null, preferKind = "image-line", cursorLine = null } = {}) {
+    menu.addItem((item) => {
+      menu._myAnkiIoItem = item;
+      item
+        .setTitle(t("Image Occlusion erstellen", "Create Image Occlusion"))
+        .setIcon("image")
+        .onClick(() => {
+          if (imageRef) {
+            this.openImageOcclusionForImageRef(file, imageRef, preferKind);
+          } else if (typeof cursorLine === "number") {
+            this.openImageOcclusionAtLine(file, cursorLine);
+          }
+        });
+    });
+    this.promoteImageOcclusionMenuItem(menu);
   }
 
   /**
@@ -2336,19 +2590,60 @@ class MyAnkiSyncPlugin extends obsidian.Plugin {
     }
   }
 
-  async collectGlobalActiveAnkiIds(markdownFiles = null) {
-    const files = markdownFiles || this.app.vault.getMarkdownFiles();
-    const globalActiveAnkiIds = new Set();
-    const commentScanRegex = /<!--\s*anki:(\d+)\s*-->/gi;
-    for (const mdFile of files) {
-      const raw = await this.app.vault.read(mdFile);
-      commentScanRegex.lastIndex = 0;
-      let m;
-      while ((m = commentScanRegex.exec(raw)) !== null) {
-        globalActiveAnkiIds.add(Number(m[1]));
+  extractFileSyncContext(rawContent, filePath, forceScan = false) {
+    const idSet = extractCommentIdsFromContent(rawContent);
+
+    const parsed = parseNote(rawContent, filePath, this.settings, {
+      forceScan
+    });
+    const hashSet = new Set();
+    if (parsed.eligible && Array.isArray(parsed.cards)) {
+      for (const card of parsed.cards) {
+        if (card.hash) {
+          hashSet.add(card.hash);
+        }
       }
     }
-    return globalActiveAnkiIds;
+    return { idSet, hashSet };
+  }
+
+  async collectVaultSyncContext(markdownFiles = null, pendingSet = null) {
+    const files = markdownFiles || this.app.vault.getMarkdownFiles();
+    const commentIdsByFile = new Map();
+    const hashesByFile = new Map();
+
+    for (const mdFile of files) {
+      const raw = await this.app.vault.read(mdFile);
+      const forceThis = Boolean(pendingSet && pendingSet.has(mdFile.path));
+      const { idSet, hashSet } = this.extractFileSyncContext(raw, mdFile.path, forceThis);
+      commentIdsByFile.set(mdFile.path, idSet);
+      hashesByFile.set(mdFile.path, hashSet);
+    }
+
+    return { commentIdsByFile, hashesByFile };
+  }
+
+  buildGlobalExclusionSets(vaultContext, excludeFilePath) {
+    const globalActiveAnkiIds = new Set();
+    const globalActiveCardHashes = new Set();
+    const otherNoteHashesByPath = new Map();
+
+    for (const [path, idSet] of vaultContext.commentIdsByFile.entries()) {
+      if (path === excludeFilePath) continue;
+      for (const id of idSet) {
+        globalActiveAnkiIds.add(id);
+      }
+    }
+
+    for (const [path, hashSet] of vaultContext.hashesByFile.entries()) {
+      if (path === excludeFilePath) continue;
+      otherNoteHashesByPath.set(path, hashSet);
+      for (const h of hashSet) {
+        globalActiveCardHashes.add(h);
+      }
+    }
+
+    return { globalActiveAnkiIds, globalActiveCardHashes, otherNoteHashesByPath };
   }
 
   async syncSingleNote(file, forceScan = false) {
@@ -2364,10 +2659,16 @@ class MyAnkiSyncPlugin extends obsidian.Plugin {
       const client = this.createAnkiClient();
       await client.ensureModels();
 
+      const pendingSet = new Set(this.settings.pendingOfflineNotes || []);
       const otherFiles = this.app.vault
         .getMarkdownFiles()
         .filter((f) => f.path !== file.path);
-      const globalActiveAnkiIds = await this.collectGlobalActiveAnkiIds(otherFiles);
+      const vaultContext = await this.collectVaultSyncContext(otherFiles, pendingSet);
+      const {
+        globalActiveAnkiIds,
+        globalActiveCardHashes,
+        otherNoteHashesByPath
+      } = this.buildGlobalExclusionSets(vaultContext, file.path);
 
       const content = await this.app.vault.read(file);
       const stats = await syncNoteWithAnki({
@@ -2376,17 +2677,21 @@ class MyAnkiSyncPlugin extends obsidian.Plugin {
         vaultName: this.app.vault.getName(),
         settings: this.settings,
         client,
-        forceScan,
+        forceScan: forceScan || pendingSet.has(file.path),
         globalActiveAnkiIds,
+        globalActiveCardHashes,
+        otherNoteHashesByPath,
         resolveMediaBase64: (ref, path) => this.resolveMediaBase64(ref, path),
         writeUpdatedNoteContent: async (newContent) => {
           await this.safeWriteUpdatedNoteContent(file, content, newContent);
         }
       });
 
-      this.settings.pendingOfflineNotes = (
-        this.settings.pendingOfflineNotes || []
-      ).filter((p) => p !== file.path);
+      if (stats.errors.length === 0) {
+        this.settings.pendingOfflineNotes = (
+          this.settings.pendingOfflineNotes || []
+        ).filter((p) => p !== file.path);
+      }
 
       await this.saveSettings();
 
@@ -2432,10 +2737,16 @@ class MyAnkiSyncPlugin extends obsidian.Plugin {
       await client.ensureModels();
 
       const markdownFiles = this.app.vault.getMarkdownFiles();
+      const existingPaths = new Set(markdownFiles.map((f) => f.path));
+      for (const p of pendingSet) {
+        if (!existingPaths.has(p)) {
+          pendingSet.delete(p);
+        }
+      }
 
-      // Collect all <!--anki:ID--> references across the vault first so moving a card
-      // between notes never triggers premature deletion regardless of file sync order.
-      const globalActiveAnkiIds = await this.collectGlobalActiveAnkiIds(markdownFiles);
+      // Collect all <!--anki:ID--> references & active card hashes across the vault first so
+      // moving a card between notes never triggers duplicate creation or premature deletion.
+      const vaultContext = await this.collectVaultSyncContext(markdownFiles, pendingSet);
 
       let totalCreated = 0;
       let totalUpdated = 0;
@@ -2447,6 +2758,13 @@ class MyAnkiSyncPlugin extends obsidian.Plugin {
       for (const file of markdownFiles) {
         const content = await this.app.vault.read(file);
         const forceThis = pendingSet.has(file.path);
+        const {
+          globalActiveAnkiIds,
+          globalActiveCardHashes,
+          otherNoteHashesByPath
+        } = this.buildGlobalExclusionSets(vaultContext, file.path);
+
+        let updatedNoteContent = content;
         const stats = await syncNoteWithAnki({
           notePath: file.path,
           content,
@@ -2455,8 +2773,11 @@ class MyAnkiSyncPlugin extends obsidian.Plugin {
           client,
           forceScan: forceThis,
           globalActiveAnkiIds,
+          globalActiveCardHashes,
+          otherNoteHashesByPath,
           resolveMediaBase64: (ref, path) => this.resolveMediaBase64(ref, path),
           writeUpdatedNoteContent: async (newContent) => {
+            updatedNoteContent = newContent;
             await this.safeWriteUpdatedNoteContent(file, content, newContent);
           }
         });
@@ -2469,6 +2790,13 @@ class MyAnkiSyncPlugin extends obsidian.Plugin {
           totalDeleted += stats.deleted;
           totalUnchanged += stats.unchanged;
           allErrors.push(...stats.errors);
+          const postSynced = this.extractFileSyncContext(
+            updatedNoteContent,
+            file.path,
+            forceThis
+          );
+          vaultContext.commentIdsByFile.set(file.path, postSynced.idSet);
+          vaultContext.hashesByFile.set(file.path, postSynced.hashSet);
         }
 
         if (stats.errors.length === 0) {

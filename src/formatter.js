@@ -5,6 +5,9 @@
  * wikilinks, images/audio, lists, and formatting) into clean HTML for Anki.
  */
 
+const MEDIA_IMAGE_EXT_REGEX = /\.(png|jpe?g|gif|webp|svg|bmp|ico|avif|tiff?)$/i;
+const MEDIA_AUDIO_EXT_REGEX = /\.(mp3|wav|ogg|oga|m4a|flac|aac|opus)$/i;
+
 /**
  * Escape HTML special characters.
  * @param {string} str
@@ -86,13 +89,20 @@ function formatMarkdownForAnki(markdown) {
 
   // 5. Extract Obsidian Wiki Media Embeds: ![[image.png]] or ![[folder/image.png|300]]
   text = text.replace(/!\[\[([^\]|]+)(?:\|([^\]]+))?\]\]/g, (_, rawTarget, sizeSpec) => {
-    const cleanTarget = rawTarget.trim().replace(/\\/g, "/").split("#")[0].trim();
+    const cleanTarget = rawTarget.trim().replace(/\\/g, "/").split("#")[0].split("?")[0].trim();
     // AnkiConnect normalizes stored media filenames to lowercase on Linux
     const fileName = cleanTarget.split("/").pop().toLowerCase();
+
+    if (
+      !cleanTarget ||
+      (!MEDIA_IMAGE_EXT_REGEX.test(fileName) && !MEDIA_AUDIO_EXT_REGEX.test(fileName))
+    ) {
+      return sizeSpec ? sizeSpec.trim() : rawTarget.trim().replace(/^#/, "");
+    }
+
     mediaRefs.push(cleanTarget);
 
-    const isAudio = /\.(mp3|wav|ogg|m4a|flac)$/i.test(fileName);
-    if (isAudio) {
+    if (MEDIA_AUDIO_EXT_REGEX.test(fileName)) {
       return putPlaceholder(`[sound:${fileName}]`);
     }
 
@@ -108,10 +118,10 @@ function formatMarkdownForAnki(markdown) {
     return putPlaceholder(`<img src="${escapeHtml(fileName)}"${widthAttr}>`);
   });
 
-  // 6. Extract Standard Markdown Images: ![alt](path/to/image.png)
+  // 6. Extract Standard Markdown Images & Audio: ![alt](path/to/image.png)
   text = text.replace(/!\[([^\]]*)\]\(([^)]+)\)/g, (_, alt, rawUrl) => {
     const cleanUrl = rawUrl.trim();
-    if (/^https?:\/\//i.test(cleanUrl)) {
+    if (/^(?:https?:|data:)/i.test(cleanUrl)) {
       return putPlaceholder(
         `<img src="${escapeHtml(cleanUrl)}" alt="${escapeHtml(alt)}">`
       );
@@ -119,10 +129,20 @@ function formatMarkdownForAnki(markdown) {
     const decoded = safeDecodeURIComponent(cleanUrl).replace(/\\/g, "/");
     const cleanPath = decoded.split("#")[0].split("?")[0].trim();
     const fileName = cleanPath.split("/").pop().toLowerCase();
-    mediaRefs.push(cleanPath);
-    return putPlaceholder(
-      `<img src="${escapeHtml(fileName)}" alt="${escapeHtml(alt)}">`
-    );
+
+    if (MEDIA_AUDIO_EXT_REGEX.test(fileName)) {
+      mediaRefs.push(cleanPath);
+      return putPlaceholder(`[sound:${fileName}]`);
+    }
+
+    if (cleanPath && MEDIA_IMAGE_EXT_REGEX.test(fileName)) {
+      mediaRefs.push(cleanPath);
+      return putPlaceholder(
+        `<img src="${escapeHtml(fileName)}" alt="${escapeHtml(alt)}">`
+      );
+    }
+
+    return putPlaceholder(escapeHtml(alt || cleanPath));
   });
 
   // 7. Convert Obsidian Internal Wikilinks [[Target|Alias]] or [[Target]] -> clean text
@@ -133,7 +153,7 @@ function formatMarkdownForAnki(markdown) {
   // 8. Temporarily protect Anki Cloze delimiters {{c1::...::...}} so their braces/colons stay intact
   // while still allowing inner markdown formatting!
   text = text.replace(
-    /\{\{c(\d+)::([\s\S]+?)(?:::([^}\n:]+?))?\}\}(?!\})/g,
+    /\{\{c(\d+)::((?:(?!\{\{)[\s\S])+?)(?:::([^}\n:]+?))?\}\}(?!\})/g,
     (_, num, answer, hint) => {
       const openTok = putPlaceholder(`{{c${num}::`);
       const closeTok = putPlaceholder(hint ? `::${escapeHtml(hint)}}}` : `}}`);

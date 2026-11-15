@@ -832,7 +832,7 @@ function parseMetadata(lines) {
     }
 
     const cleaned = line
-      .replace(/`[^`]*`/g, " ")
+      .replace(/(`+)([^\n]*?[^`\n])\1(?!`)/g, " ")
       .replace(/<!--[\s\S]*?-->/g, " ");
 
     const tagRegex = /(?:^|\s)(#[a-zA-Z0-9_\-/äöüÄÖÜß.]+)/g;
@@ -855,17 +855,31 @@ function parseMetadata(lines) {
 
 /**
  * Strip <!--anki:12345--> comments from text while returning any found Anki ID.
+ * Protects fenced code blocks and inline code spans so literal comment examples stay intact.
  */
 function extractAndStripAnkiComment(text) {
+  const protectedCode = [];
+  const protect = (match) => {
+    const token = `\x00PROTECTED_COMMENT_CODE_${protectedCode.length}\x00`;
+    protectedCode.push(match);
+    return token;
+  };
+
+  let working = String(text || "")
+    .replace(/^[^\S\r\n]*(`{3,}|~{3,})[^\n]*\n[\s\S]*?^[^\S\r\n]*\1[^\S\r\n]*$/gm, protect)
+    .replace(/(`+)([^\n]*?[^`\n])\1(?!`)/g, protect);
+
   let ankiId = null;
-  const match = text.match(ANKI_ID_COMMENT_REGEX);
+  const match = working.match(ANKI_ID_COMMENT_REGEX);
   if (match) {
     ankiId = Number(match[1]);
   }
-  const cleanText = text
-    .replace(/<!--\s*anki:\d+\s*-->/gi, "")
-    .trimEnd();
-  return { cleanText, ankiId };
+  working = working.replace(/<!--\s*anki:\d+\s*-->/gi, "").trimEnd();
+  working = working.replace(
+    /\x00PROTECTED_COMMENT_CODE_(\d+)\x00/g,
+    (_, idx) => protectedCode[Number(idx)]
+  );
+  return { cleanText: working, ankiId };
 }
 
 /**
@@ -1033,8 +1047,8 @@ function processClozeText(text, settings) {
   };
 
   let working = text
-    .replace(/(`{3,}|~{3,})[\s\S]*?\1/g, protect)
-    .replace(/`[^`\n]+`/g, protect);
+    .replace(/^[^\S\r\n]*(`{3,}|~{3,})[^\n]*\n[\s\S]*?^[^\S\r\n]*\1[^\S\r\n]*$/gm, protect)
+    .replace(/(`+)([^\n]*?[^`\n])\1(?!`)/g, protect);
 
   let hasCloze = false;
   let nextAutoClozeNum = 1;
@@ -1192,6 +1206,10 @@ function parseNote(content, notePath, settings, options = {}) {
 
   const singleSep = String(settings.singleLineSeparator || "::");
   const singleRevSep = String(settings.singleLineReversedSeparator || ":::");
+  const sepCandidates = [
+    { sep: singleRevSep, type: "reversed" },
+    { sep: singleSep, type: "basic" }
+  ].sort((a, b) => b.sep.length - a.sep.length);
 
   const cards = [];
   const consumedLines = new Set();
@@ -1365,10 +1383,20 @@ function parseNote(content, notePath, settings, options = {}) {
               }
 
               if (!endMarker) {
+                const nextIsMultilineSep =
+                  answerLines.length > 0 &&
+                  j + 1 < lines.length &&
+                  !lineInBlock[j + 1] &&
+                  ((multilineSep && lines[j + 1].trim() === multilineSep) ||
+                    (multilineRevSep && lines[j + 1].trim() === multilineRevSep));
                 if (
                   jTrim === "" ||
                   /^\s*#{1,6}\s+/.test(jRaw) ||
-                  INLINE_DECK_DIRECTIVE_REGEX.test(jRaw)
+                  INLINE_DECK_DIRECTIVE_REGEX.test(jRaw) ||
+                  (multilineSep && jTrim === multilineSep) ||
+                  (multilineRevSep && jTrim === multilineRevSep) ||
+                  nextIsMultilineSep ||
+                  sepCandidates.some((c) => c.sep && splitSingleLineBySeparator(jRaw, c.sep))
                 ) {
                   break;
                 }
@@ -1421,14 +1449,11 @@ function parseNote(content, notePath, settings, options = {}) {
             }
           }
         }
+        blockStartLine = i + 1;
+        continue;
       }
 
       // 2. Check for Single-line Reversed (`:::`) or Single-line Basic (`::`)
-      const sepCandidates = [
-        { sep: singleRevSep, type: "reversed" },
-        { sep: singleSep, type: "basic" }
-      ].sort((a, b) => b.sep.length - a.sep.length);
-
       let matchedSingle = null;
       for (const candidate of sepCandidates) {
         if (!candidate.sep) continue;
@@ -1597,17 +1622,61 @@ function parseNote(content, notePath, settings, options = {}) {
   };
 }
 
+/**
+ * Extract all active numeric Anki IDs from `<!--anki:ID-->` comments in a Markdown document,
+ * ignoring YAML frontmatter, fenced code blocks, math blocks, and inline code spans.
+ */
+function extractCommentIdsFromContent(content) {
+  const ids = new Set();
+  const lines = String(content || "").replace(/\r\n/g, "\n").split("\n");
+  const metadata = parseMetadata(lines);
+  const startLineIdx = metadata.frontmatterEndLine >= 0 ? metadata.frontmatterEndLine + 1 : 0;
+  const { lineInBlock } = computeBlockLines(lines, startLineIdx);
+  const commentRegex = /<!--\s*anki:(\d+)\s*-->/gi;
+
+  for (let i = startLineIdx; i < lines.length; i++) {
+    if (lineInBlock[i]) continue;
+    const strippedCodeLine = lines[i].replace(/(`+)([^\n]*?[^`\n])\1(?!`)/g, " ");
+    commentRegex.lastIndex = 0;
+    let m;
+    while ((m = commentRegex.exec(strippedCodeLine)) !== null) {
+      ids.add(Number(m[1]));
+    }
+  }
+
+  return ids;
+}
+
 function stripAnkiCommentsFromContent(content) {
   const lineEnding = content.includes("\r\n") ? "\r\n" : "\n";
   const lines = content.replace(/\r\n/g, "\n").split("\n");
+  const metadata = parseMetadata(lines);
+  const startLineIdx = metadata.frontmatterEndLine >= 0 ? metadata.frontmatterEndLine + 1 : 0;
+  const { lineInBlock } = computeBlockLines(lines, startLineIdx);
   const filtered = [];
 
-  for (const line of lines) {
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    if (i < startLineIdx || lineInBlock[i]) {
+      filtered.push(line);
+      continue;
+    }
     if (/^\s*<!--\s*anki:\d+\s*-->\s*$/i.test(line)) {
       continue;
     }
     if (ANKI_ID_COMMENT_REGEX.test(line)) {
-      filtered.push(line.replace(/\s*<!--\s*anki:\d+\s*-->/gi, ""));
+      const codeSpans = [];
+      let cleanedLine = line.replace(/(`+)([^\n]*?[^`\n])\1(?!`)/g, (m) => {
+        const tok = `\x00STRIP_CODE_${codeSpans.length}\x00`;
+        codeSpans.push(m);
+        return tok;
+      });
+      cleanedLine = cleanedLine.replace(/\s*<!--\s*anki:\d+\s*-->/gi, "");
+      cleanedLine = cleanedLine.replace(
+        /\x00STRIP_CODE_(\d+)\x00/g,
+        (_, idx) => codeSpans[Number(idx)]
+      );
+      filtered.push(cleanedLine);
     } else {
       filtered.push(line);
     }
@@ -1664,6 +1733,8 @@ module.exports = {
   splitSingleLineBySeparator,
   processClozeText,
   parseNote,
+  extractAndStripAnkiComment,
+  extractCommentIdsFromContent,
   stripAnkiCommentsFromContent,
   applyAnkiIdsToNoteContent
 };
@@ -1678,6 +1749,9 @@ __modules["./formatter"] = function(module, exports, require) {
  * Converts Obsidian Markdown (including code blocks, LaTeX math, Cloze syntax,
  * wikilinks, images/audio, lists, and formatting) into clean HTML for Anki.
  */
+
+const MEDIA_IMAGE_EXT_REGEX = /\.(png|jpe?g|gif|webp|svg|bmp|ico|avif|tiff?)$/i;
+const MEDIA_AUDIO_EXT_REGEX = /\.(mp3|wav|ogg|oga|m4a|flac|aac|opus)$/i;
 
 /**
  * Escape HTML special characters.
@@ -1760,13 +1834,20 @@ function formatMarkdownForAnki(markdown) {
 
   // 5. Extract Obsidian Wiki Media Embeds: ![[image.png]] or ![[folder/image.png|300]]
   text = text.replace(/!\[\[([^\]|]+)(?:\|([^\]]+))?\]\]/g, (_, rawTarget, sizeSpec) => {
-    const cleanTarget = rawTarget.trim().replace(/\\/g, "/").split("#")[0].trim();
+    const cleanTarget = rawTarget.trim().replace(/\\/g, "/").split("#")[0].split("?")[0].trim();
     // AnkiConnect normalizes stored media filenames to lowercase on Linux
     const fileName = cleanTarget.split("/").pop().toLowerCase();
+
+    if (
+      !cleanTarget ||
+      (!MEDIA_IMAGE_EXT_REGEX.test(fileName) && !MEDIA_AUDIO_EXT_REGEX.test(fileName))
+    ) {
+      return sizeSpec ? sizeSpec.trim() : rawTarget.trim().replace(/^#/, "");
+    }
+
     mediaRefs.push(cleanTarget);
 
-    const isAudio = /\.(mp3|wav|ogg|m4a|flac)$/i.test(fileName);
-    if (isAudio) {
+    if (MEDIA_AUDIO_EXT_REGEX.test(fileName)) {
       return putPlaceholder(`[sound:${fileName}]`);
     }
 
@@ -1782,10 +1863,10 @@ function formatMarkdownForAnki(markdown) {
     return putPlaceholder(`<img src="${escapeHtml(fileName)}"${widthAttr}>`);
   });
 
-  // 6. Extract Standard Markdown Images: ![alt](path/to/image.png)
+  // 6. Extract Standard Markdown Images & Audio: ![alt](path/to/image.png)
   text = text.replace(/!\[([^\]]*)\]\(([^)]+)\)/g, (_, alt, rawUrl) => {
     const cleanUrl = rawUrl.trim();
-    if (/^https?:\/\//i.test(cleanUrl)) {
+    if (/^(?:https?:|data:)/i.test(cleanUrl)) {
       return putPlaceholder(
         `<img src="${escapeHtml(cleanUrl)}" alt="${escapeHtml(alt)}">`
       );
@@ -1793,10 +1874,20 @@ function formatMarkdownForAnki(markdown) {
     const decoded = safeDecodeURIComponent(cleanUrl).replace(/\\/g, "/");
     const cleanPath = decoded.split("#")[0].split("?")[0].trim();
     const fileName = cleanPath.split("/").pop().toLowerCase();
-    mediaRefs.push(cleanPath);
-    return putPlaceholder(
-      `<img src="${escapeHtml(fileName)}" alt="${escapeHtml(alt)}">`
-    );
+
+    if (MEDIA_AUDIO_EXT_REGEX.test(fileName)) {
+      mediaRefs.push(cleanPath);
+      return putPlaceholder(`[sound:${fileName}]`);
+    }
+
+    if (cleanPath && MEDIA_IMAGE_EXT_REGEX.test(fileName)) {
+      mediaRefs.push(cleanPath);
+      return putPlaceholder(
+        `<img src="${escapeHtml(fileName)}" alt="${escapeHtml(alt)}">`
+      );
+    }
+
+    return putPlaceholder(escapeHtml(alt || cleanPath));
   });
 
   // 7. Convert Obsidian Internal Wikilinks [[Target|Alias]] or [[Target]] -> clean text
@@ -1807,7 +1898,7 @@ function formatMarkdownForAnki(markdown) {
   // 8. Temporarily protect Anki Cloze delimiters {{c1::...::...}} so their braces/colons stay intact
   // while still allowing inner markdown formatting!
   text = text.replace(
-    /\{\{c(\d+)::([\s\S]+?)(?:::([^}\n:]+?))?\}\}(?!\})/g,
+    /\{\{c(\d+)::((?:(?!\{\{)[\s\S])+?)(?:::([^}\n:]+?))?\}\}(?!\})/g,
     (_, num, answer, hint) => {
       const openTok = putPlaceholder(`{{c${num}::`);
       const closeTok = putPlaceholder(hint ? `::${escapeHtml(hint)}}}` : `}}`);
@@ -1952,6 +2043,8 @@ const {
   parseNote,
   applyAnkiIdsToNoteContent,
   stripAnkiCommentsFromContent,
+  extractCommentIdsFromContent,
+  safeDecodeURIComponent,
   ANKI_ID_COMMENT_REGEX
 } = require("./parser");
 const { formatMarkdownForAnki, buildObsidianSourceLink, escapeHtml } = require("./formatter");
@@ -2368,7 +2461,8 @@ class AnkiConnectClient {
   }
 
   async ensureModels() {
-    const existing = new Set(await this.modelNames());
+    const names = await this.modelNames();
+    const existing = new Set(Array.isArray(names) ? names : []);
     const defs = getModelDefinitions(this.settings);
     for (const def of defs) {
       if (!existing.has(def.modelName)) {
@@ -2445,8 +2539,13 @@ function buildAnkiNotePayload(card, noteTags, vaultName, notePath, settings) {
 
   if (card.type === "occlusion" && card.occlusion) {
     modelName = settings.occlusionModelName || "My-Anki Image Occlusion";
-    const imageFileName = card.occlusion.imageRef.split("/").pop().toLowerCase();
-    mediaRefs = [card.occlusion.imageRef];
+    const cleanOccRef = safeDecodeURIComponent(card.occlusion.imageRef)
+      .replace(/\\/g, "/")
+      .split("#")[0]
+      .split("?")[0]
+      .trim();
+    const imageFileName = cleanOccRef.split("/").pop().toLowerCase();
+    mediaRefs = cleanOccRef ? [cleanOccRef] : [];
 
     const headerFormatted = formatMarkdownForAnki(card.occlusion.header || "");
     const extraFormatted = formatMarkdownForAnki(card.occlusion.extra || "");
@@ -2503,14 +2602,29 @@ function buildAnkiNotePayload(card, noteTags, vaultName, notePath, settings) {
   );
 
   if (settings.syncNoteTagsToAnki && Array.isArray(noteTags)) {
-    const triggerSet = new Set(
-      (settings.flashcardTags || []).map((t) =>
-        String(t || "").trim().replace(/^#/, "").toLowerCase()
+    const excludedPrefixes = [
+      ...(settings.flashcardTags || []),
+      "deck",
+      "kategorie"
+    ]
+      .map((t) =>
+        String(t || "")
+          .trim()
+          .replace(/^#/, "")
+          .replace(/\s+/g, "_")
+          .replace(/\/+$/, "")
+          .toLowerCase()
       )
-    );
+      .filter(Boolean);
+
     for (const rawTag of noteTags) {
       const cleanTag = String(rawTag || "").trim().replace(/^#/, "").replace(/\s+/g, "_");
-      if (cleanTag && !triggerSet.has(cleanTag.toLowerCase())) {
+      if (!cleanTag) continue;
+      const lowerTag = cleanTag.toLowerCase();
+      const isExcluded = excludedPrefixes.some(
+        (prefix) => lowerTag === prefix || lowerTag.startsWith(`${prefix}/`)
+      );
+      if (!isExcluded) {
         tagSet.add(cleanTag.replace(/\//g, "::"));
       }
     }
@@ -2552,7 +2666,9 @@ async function syncNoteWithAnki({
   forceScan = false,
   resolveMediaBase64 = null,
   writeUpdatedNoteContent = null,
-  globalActiveAnkiIds = null
+  globalActiveAnkiIds = null,
+  globalActiveCardHashes = null,
+  otherNoteHashesByPath = null
 }) {
   const parsed = parseNote(content, notePath, settings, { forceScan });
 
@@ -2602,6 +2718,25 @@ async function syncNoteWithAnki({
         if (item !== keeper) {
           item.card.ankiId = null;
           item.card._hadDuplicateAnkiId = true;
+        }
+      }
+    }
+  }
+
+  // Handle cross-note copy-pasted <!--anki:ID--> vs explicit cross-note moves
+  for (const card of parsed.cards) {
+    if (card.ankiId && !prevEntries.some((e) => e.ankiId === card.ankiId)) {
+      if (globalActiveAnkiIds && globalActiveAnkiIds.has(card.ankiId)) {
+        card.ankiId = null;
+        card._hadDuplicateAnkiId = true;
+      } else {
+        for (const [otherPath, otherState] of Object.entries(settings.internalCardState)) {
+          if (otherPath === notePath || !otherState) continue;
+          for (const [entryKey, entry] of Object.entries(otherState)) {
+            if (entry && entry.ankiId === card.ankiId) {
+              delete otherState[entryKey];
+            }
+          }
         }
       }
     }
@@ -2670,6 +2805,32 @@ async function syncNoteWithAnki({
       if (posMatch) {
         card.ankiId = posMatch.ankiId;
         usedStateIds.add(posMatch.ankiId);
+      }
+    }
+  }
+
+  // Pass 4: Adopt card ID from another note if the card (exact content hash) moved across notes
+  for (let idx = 0; idx < parsed.cards.length; idx++) {
+    const card = parsed.cards[idx];
+    if (!card.ankiId && !card._hadDuplicateAnkiId && card.hash) {
+      let adopted = null;
+      for (const [otherPath, otherState] of Object.entries(settings.internalCardState)) {
+        if (otherPath === notePath || !otherState) continue;
+        if (otherNoteHashesByPath && otherNoteHashesByPath.get(otherPath)?.has(card.hash)) {
+          continue;
+        }
+        for (const [entryKey, entry] of Object.entries(otherState)) {
+          if (entry && entry.ankiId && !usedStateIds.has(entry.ankiId) && entry.hash === card.hash) {
+            adopted = { otherState, entryKey, ankiId: Number(entry.ankiId) };
+            break;
+          }
+        }
+        if (adopted) break;
+      }
+      if (adopted) {
+        card.ankiId = adopted.ankiId;
+        usedStateIds.add(adopted.ankiId);
+        delete adopted.otherState[adopted.entryKey];
       }
     }
   }
@@ -2912,21 +3073,45 @@ async function syncNoteWithAnki({
   }
 
   // Protect cards whose <!--anki:ID--> comment still exists in the note (e.g. temporary syntax typo)
-  const rawCommentIds = new Set();
-  const rawCommentRegex = /<!--\s*anki:(\d+)\s*-->/gi;
-  let rcm;
-  while ((rcm = rawCommentRegex.exec(String(content || ""))) !== null) {
-    rawCommentIds.add(Number(rcm[1]));
-  }
+  const rawCommentIds = extractCommentIdsFromContent(content);
   for (const prevEntry of prevEntries) {
     if (
       prevEntry.ankiId &&
       !activeAnkiIds.has(prevEntry.ankiId) &&
-      !replacedAnkiIds.has(prevEntry.ankiId) &&
-      rawCommentIds.has(prevEntry.ankiId)
+      !replacedAnkiIds.has(prevEntry.ankiId)
     ) {
-      activeAnkiIds.add(prevEntry.ankiId);
-      nextNoteState[`preserved_${prevEntry.ankiId}`] = prevEntry;
+      if (rawCommentIds.has(prevEntry.ankiId)) {
+        activeAnkiIds.add(prevEntry.ankiId);
+        nextNoteState[`preserved_${prevEntry.ankiId}`] = prevEntry;
+      } else {
+        if (otherNoteHashesByPath && prevEntry.hash) {
+          // If this card moved to another note, transfer ownership to that note so ID & history stay intact
+          for (const [targetPath, targetHashes] of otherNoteHashesByPath.entries()) {
+            if (targetPath === notePath || !(targetHashes instanceof Set) || !targetHashes.has(prevEntry.hash)) {
+              continue;
+            }
+            if (!settings.internalCardState[targetPath]) {
+              settings.internalCardState[targetPath] = {};
+            }
+            const targetState = settings.internalCardState[targetPath];
+            const alreadyHasHashId = Object.values(targetState).some(
+              (e) => e && e.ankiId && e.hash === prevEntry.hash
+            );
+            if (!alreadyHasHashId) {
+              targetState[`transferred_${prevEntry.ankiId}`] = {
+                ...prevEntry,
+                cardIndex: -1
+              };
+              activeAnkiIds.add(prevEntry.ankiId);
+              break;
+            }
+          }
+        }
+        if (!activeAnkiIds.has(prevEntry.ankiId) && stats.errors.length > 0) {
+          activeAnkiIds.add(prevEntry.ankiId);
+          nextNoteState[`preserved_${prevEntry.ankiId}`] = prevEntry;
+        }
+      }
     }
   }
 
@@ -2941,20 +3126,24 @@ async function syncNoteWithAnki({
       }
     }
 
-    const orphanedIds = Array.from(
-      new Set(
-        prevEntries
-          .map((e) => e.ankiId)
-          .filter(
-            (id) =>
-              id &&
-              !activeAnkiIds.has(id) &&
-              !replacedAnkiIds.has(id) &&
-              !otherNotesActiveIds.has(id) &&
-              !(globalActiveAnkiIds && globalActiveAnkiIds.has(id))
-          )
-      )
-    );
+    const orphanedEntries = [];
+    const seenOrphanIds = new Set();
+    for (const e of prevEntries) {
+      if (
+        e.ankiId &&
+        !activeAnkiIds.has(e.ankiId) &&
+        !replacedAnkiIds.has(e.ankiId) &&
+        !otherNotesActiveIds.has(e.ankiId) &&
+        !(globalActiveAnkiIds && globalActiveAnkiIds.has(e.ankiId)) &&
+        !(globalActiveCardHashes && e.hash && globalActiveCardHashes.has(e.hash))
+      ) {
+        if (!seenOrphanIds.has(e.ankiId)) {
+          seenOrphanIds.add(e.ankiId);
+          orphanedEntries.push(e);
+        }
+      }
+    }
+    const orphanedIds = orphanedEntries.map((e) => e.ankiId);
 
     if (orphanedIds.length > 0) {
       try {
@@ -2962,6 +3151,9 @@ async function syncNoteWithAnki({
         stats.deleted += orphanedIds.length;
       } catch (err) {
         stats.errors.push(`Fehler beim Löschen entfernter Karten: ${err.message}`);
+        for (const entry of orphanedEntries) {
+          nextNoteState[`preserved_${entry.ankiId}`] = entry;
+        }
       }
     }
   }
@@ -2969,7 +3161,7 @@ async function syncNoteWithAnki({
   settings.internalCardState[notePath] = nextNoteState;
 
   if (writeUpdatedNoteContent) {
-    if (settings.idStorageMode === "internal") {
+    if (settings.idStorageMode === "internal" && stats.errors.length === 0) {
       if (ANKI_ID_COMMENT_REGEX.test(content)) {
         const cleanedContent = stripAnkiCommentsFromContent(content);
         if (cleanedContent !== content) {
@@ -3021,6 +3213,7 @@ const {
   parseOcclusionBlock,
   serializeOcclusionBlock,
   computeBlockLines,
+  extractCommentIdsFromContent,
   safeDecodeURIComponent,
   INLINE_DECK_DIRECTIVE_REGEX
 } = require("./parser");
@@ -3726,11 +3919,37 @@ class ImageOcclusionModal extends obsidian.Modal {
       const content = await this.app.vault.read(this.file);
       const lineEnding = content.includes("\r\n") ? "\r\n" : "\n";
       const lines = content.replace(/\r\n/g, "\n").split("\n");
-      const start = this.currentItem.startLine;
-      const end = this.currentItem.endLine;
+
+      const currentItems = findImagesAndOcclusionsInNote(content);
+      const sameKindAndRef = currentItems.filter(
+        (it) => it.kind === this.currentItem.kind && it.imageRef === this.currentItem.imageRef
+      );
+      sameKindAndRef.sort(
+        (a, b) =>
+          Math.abs(a.startLine - this.currentItem.startLine) -
+          Math.abs(b.startLine - this.currentItem.startLine)
+      );
+      const matchedItem =
+        sameKindAndRef[0] ||
+        currentItems.find((it) => it.imageRef === this.imageRef);
+
+      if (!matchedItem) {
+        new obsidian.Notice(
+          t(
+            "Zielbild oder Occlusion-Block wurde in der Notiz nicht mehr gefunden. Speichern abgebrochen, um Datenverlust zu vermeiden.",
+            "Target image or occlusion block was no longer found in the note. Save aborted to prevent data loss."
+          ),
+          7000
+        );
+        return;
+      }
+
+      this.currentItem = matchedItem;
+      const start = matchedItem.startLine;
+      const end = matchedItem.endLine;
 
       if (this.rects.length === 0) {
-        if (this.currentItem.kind === "occlusion-block") {
+        if (matchedItem.kind === "occlusion-block") {
           // Revert occlusion block back to normal image embed if all shapes were deleted
           let removeCount = end - start + 1;
           if (
@@ -4631,6 +4850,10 @@ class MyAnkiSettingTab extends obsidian.PluginSettingTab {
 class MyAnkiSyncPlugin extends obsidian.Plugin {
   async onload() {
     this.isSyncing = false;
+    this.lastContextMenuImage = null;
+    this.lastContextMenuOnOcclusionTime = 0;
+    this.origMenuShowAtMouseEvent = null;
+    this.origMenuShowAtPosition = null;
     await this.loadSettings();
 
     // Ribbon Icon: Sync all flashcards
@@ -4657,64 +4880,130 @@ class MyAnkiSyncPlugin extends obsidian.Plugin {
       }
     );
 
-    // 1. Direct Right-Click on any rendered image (`<img>` or `.image-embed`) in a note!
-    this.registerDomEvent(document, "contextmenu", (ev) => {
-      const target = ev.target;
-      if (!target || !(target instanceof HTMLElement)) return;
+    // 1. Capture-phase Right-Click detection on plain rendered images (`<img>` / `.image-embed`)
+    this.registerDomEvent(
+      document,
+      "contextmenu",
+      (ev) => {
+        this.lastContextMenuImage = null;
+        this.lastContextMenuOnOcclusionTime = 0;
 
-      // Ignore clicks inside our own modal
-      if (target.closest(".my-anki-io-modal")) return;
+        const target = ev.target;
+        if (!target || !(target instanceof HTMLElement)) return;
+        if (target.closest(".my-anki-io-modal")) return;
 
-      const occlusionCard = target.closest(".my-anki-io-embed-card");
-      const imgEmbed = target.closest(".internal-embed.image-embed, .image-embed");
-      const isImgTag = target.tagName === "IMG" && target.closest(".markdown-rendered, .cm-editor");
-
-      if (!imgEmbed && !isImgTag && !occlusionCard) return;
-
-      const activeFile = this.app.workspace.getActiveFile();
-      if (!activeFile || activeFile.extension !== "md") return;
-
-      // Extract image name/path from the clicked element
-      let clickedImageRef =
-        occlusionCard?.dataset?.imageRef ||
-        imgEmbed?.getAttribute("src") ||
-        "";
-
-      if (!clickedImageRef && target.tagName === "IMG") {
-        const rawSrc = target.getAttribute("src") || "";
-        const cleanUrl = safeDecodeURIComponent(rawSrc.split("?")[0].split("#")[0]);
-        if (cleanUrl && !cleanUrl.startsWith("data:")) {
-          clickedImageRef = cleanUrl.split("/").pop() || "";
+        if (target.closest(".my-anki-io-embed-card")) {
+          this.lastContextMenuOnOcclusionTime = Date.now();
+          return;
         }
+
+        const imgEmbed = target.closest(".internal-embed.image-embed, .image-embed");
+        const imgEl =
+          target.tagName === "IMG" ? target : imgEmbed?.querySelector("img") || null;
+        const isImgTag =
+          Boolean(imgEl) &&
+          Boolean(
+            imgEl.closest(
+              ".markdown-rendered, .cm-editor, .markdown-preview-view, .markdown-reading-view"
+            )
+          );
+
+        if (!imgEmbed && !isImgTag) return;
+
+        const activeFile = this.app.workspace.getActiveFile();
+        if (!activeFile || activeFile.extension !== "md") return;
+
+        let clickedImageRef = imgEmbed?.getAttribute("src") || "";
+
+        if (!clickedImageRef && imgEl) {
+          const rawSrc = imgEl.getAttribute("src") || "";
+          const cleanUrl = safeDecodeURIComponent(rawSrc.split("?")[0].split("#")[0]);
+          if (cleanUrl && !cleanUrl.startsWith("data:")) {
+            clickedImageRef = cleanUrl.split("/").pop() || "";
+          }
+        }
+
+        if (!clickedImageRef) {
+          clickedImageRef =
+            imgEmbed?.getAttribute("alt") ||
+            imgEl?.getAttribute("alt") ||
+            "";
+        }
+
+        if (!clickedImageRef) return;
+
+        this.lastContextMenuImage = {
+          file: activeFile,
+          imageRef: clickedImageRef,
+          preferKind: "image-line",
+          timestamp: Date.now(),
+          handled: false
+        };
+      },
+      true
+    );
+
+    // Ensure Obsidian's built-in image Menu also receives our item even if file-menu/editor-menu is skipped
+    if (obsidian.Menu && obsidian.Menu.prototype) {
+      const plugin = this;
+      this.origMenuShowAtMouseEvent = obsidian.Menu.prototype.showAtMouseEvent;
+      this.origMenuShowAtPosition = obsidian.Menu.prototype.showAtPosition;
+
+      const injectImageOcclusionIntoMenu = (menuInstance) => {
+        try {
+          const recentCtx = plugin.getRecentContextMenuImage();
+          if (
+            recentCtx &&
+            !recentCtx.handled &&
+            menuInstance &&
+            !menuInstance._myAnkiIoAdded
+          ) {
+            menuInstance._myAnkiIoAdded = true;
+            recentCtx.handled = true;
+            plugin.addImageOcclusionMenuItem(menuInstance, recentCtx.file, {
+              imageRef: recentCtx.imageRef,
+              preferKind: recentCtx.preferKind
+            });
+          }
+        } catch (_) {}
+      };
+
+      const wrapMenuShow = (origFn) =>
+        function (...args) {
+          injectImageOcclusionIntoMenu(this);
+          plugin.promoteImageOcclusionMenuItem(this);
+          const result = origFn.apply(this, args);
+          plugin.moveImageOcclusionMenuItemDomToTop(this);
+          return result;
+        };
+
+      if (typeof this.origMenuShowAtMouseEvent === "function") {
+        obsidian.Menu.prototype.showAtMouseEvent = wrapMenuShow(
+          this.origMenuShowAtMouseEvent
+        );
       }
 
-      if (!clickedImageRef) {
-        clickedImageRef =
-          imgEmbed?.getAttribute("alt") ||
-          target.getAttribute("alt") ||
-          "";
+      if (typeof this.origMenuShowAtPosition === "function") {
+        obsidian.Menu.prototype.showAtPosition = wrapMenuShow(
+          this.origMenuShowAtPosition
+        );
       }
+    }
 
-      if (!clickedImageRef) return;
+    // Bubble-phase fallback ONLY when neither file-menu/editor-menu nor Obsidian handled the click
+    this.registerDomEvent(document, "contextmenu", (ev) => {
+      const recentCtx = this.getRecentContextMenuImage();
+      if (!recentCtx || recentCtx.handled || ev.defaultPrevented) return;
 
+      recentCtx.handled = true;
       ev.preventDefault();
       ev.stopPropagation();
 
-      const preferKind = occlusionCard ? "occlusion-block" : "image-line";
-
       const menu = new obsidian.Menu();
-      menu.addItem((item) => {
-        item
-          .setTitle(
-            t(
-              "🎯 In Image Occlusion Karte umwandeln / bearbeiten",
-              "🎯 Convert to / edit Image Occlusion card"
-            )
-          )
-          .setIcon("image")
-          .onClick(() => {
-            this.openImageOcclusionForImageRef(activeFile, clickedImageRef, preferKind);
-          });
+      menu._myAnkiIoAdded = true;
+      this.addImageOcclusionMenuItem(menu, recentCtx.file, {
+        imageRef: recentCtx.imageRef,
+        preferKind: recentCtx.preferKind
       });
       menu.showAtMouseEvent(ev);
     });
@@ -4781,39 +5070,96 @@ class MyAnkiSyncPlugin extends obsidian.Plugin {
       })
     );
 
-    // 2. Editor Context Menu (if user right-clicks on a markdown image text line `![[...]]`)
+    // Prune stale offline queue paths when notes or folders are deleted
+    this.registerEvent(
+      this.app.vault.on("delete", async (file) => {
+        if (!file || !Array.isArray(this.settings.pendingOfflineNotes)) return;
+        const deletedPath = file.path;
+        let changed = false;
+        const nextPending = this.settings.pendingOfflineNotes.filter((p) => {
+          if (p === deletedPath || p.startsWith(`${deletedPath}/`)) {
+            changed = true;
+            return false;
+          }
+          return true;
+        });
+        if (changed) {
+          this.settings.pendingOfflineNotes = nextPending;
+          await this.saveSettings();
+        }
+      })
+    );
+
+    // 2. File Context Menu (adds Image Occlusion directly into Obsidian's standard image menu)
+    this.registerEvent(
+      this.app.workspace.on("file-menu", (menu, file, source, leaf) => {
+        if (
+          this.lastContextMenuOnOcclusionTime &&
+          Date.now() - this.lastContextMenuOnOcclusionTime < 1000
+        ) {
+          return;
+        }
+        if (!file) return;
+        const ext = String(file.extension || "").toLowerCase();
+        const isImageFile =
+          /^(png|jpe?g|gif|webp|svg|bmp)$/i.test(ext) ||
+          /\.(png|jpe?g|gif|webp|svg|bmp)$/i.test(file.name || "");
+        if (!isImageFile) return;
+
+        const isExplorer =
+          source === "file-explorer-context-menu" || source === "file-explorer";
+        const recentCtx = this.getRecentContextMenuImage();
+        if (isExplorer && !recentCtx) return;
+
+        const noteFile =
+          (leaf?.view?.file && leaf.view.file.extension === "md" && leaf.view.file) ||
+          recentCtx?.file ||
+          this.app.workspace.getActiveFile();
+        if (!noteFile || noteFile.extension !== "md") return;
+        if (menu._myAnkiIoAdded) return;
+
+        menu._myAnkiIoAdded = true;
+        if (recentCtx) {
+          recentCtx.handled = true;
+        }
+        this.addImageOcclusionMenuItem(menu, noteFile, {
+          imageRef: recentCtx?.imageRef || file.name,
+          preferKind: recentCtx?.preferKind || "image-line"
+        });
+      })
+    );
+
+    // 3. Editor Context Menu (if user right-clicks on a rendered image or markdown image text line)
     this.registerEvent(
       this.app.workspace.on("editor-menu", (menu, editor, view) => {
         if (!view?.file) return;
+        const isOnOcclusionCard =
+          this.lastContextMenuOnOcclusionTime &&
+          Date.now() - this.lastContextMenuOnOcclusionTime < 1000;
         const cursorLine = editor.getCursor().line;
         const lineText = editor.getLine(cursorLine) || "";
+        const isOcclusionImageLine = /^\s*(?:image|bild)\s*:/i.test(lineText);
         const hasImageOnLine =
-          /!\[\[[^\]]+\]\]/.test(lineText) || /!\[[^\]]*\]\([^)]+\)/.test(lineText);
+          !isOcclusionImageLine &&
+          (/!\[\[[^\]]+\]\]/.test(lineText) || /!\[[^\]]*\]\([^)]+\)/.test(lineText));
+        const recentCtx = this.getRecentContextMenuImage(view.file.path);
 
-        if (hasImageOnLine) {
-          menu.addItem((item) => {
-            item
-              .setTitle(
-                t(
-                  "🎯 Bild in Image Occlusion Karte umwandeln",
-                  "🎯 Convert image to Image Occlusion card"
-                )
-              )
-              .setIcon("image")
-              .onClick(() => {
-                this.openImageOcclusionAtLine(view.file, cursorLine);
-              });
-          });
+        if (!isOnOcclusionCard && (recentCtx || hasImageOnLine) && !menu._myAnkiIoAdded) {
+          menu._myAnkiIoAdded = true;
+          if (recentCtx) {
+            recentCtx.handled = true;
+            this.addImageOcclusionMenuItem(menu, view.file, {
+              imageRef: recentCtx.imageRef,
+              preferKind: recentCtx.preferKind
+            });
+          } else {
+            this.addImageOcclusionMenuItem(menu, view.file, { cursorLine });
+          }
         }
 
         menu.addItem((item) => {
           item
-            .setTitle(
-              t(
-                "My Anki: Deck / Kategorie für Notiz festlegen",
-                "My Anki: Set deck / category for note"
-              )
-            )
+            .setTitle(t("Anki-Deck festlegen", "Set Anki deck"))
             .setIcon("folder")
             .onClick(() => {
               this.openSetDeckModal(view.file);
@@ -4900,7 +5246,16 @@ class MyAnkiSyncPlugin extends obsidian.Plugin {
     this.addSettingTab(new MyAnkiSettingTab(this.app, this));
   }
 
-  onunload() {}
+  onunload() {
+    if (this.origMenuShowAtMouseEvent && obsidian.Menu && obsidian.Menu.prototype) {
+      obsidian.Menu.prototype.showAtMouseEvent = this.origMenuShowAtMouseEvent;
+      this.origMenuShowAtMouseEvent = null;
+    }
+    if (this.origMenuShowAtPosition && obsidian.Menu && obsidian.Menu.prototype) {
+      obsidian.Menu.prototype.showAtPosition = this.origMenuShowAtPosition;
+      this.origMenuShowAtPosition = null;
+    }
+  }
 
   isMobile() {
     return Boolean(obsidian.Platform && obsidian.Platform.isMobile);
@@ -5095,6 +5450,97 @@ class MyAnkiSyncPlugin extends obsidian.Plugin {
         b.toggleClass("is-revealed", allRevealed);
       }
     });
+  }
+
+  /**
+   * Return recently right-clicked image metadata captured during the current contextmenu event.
+   */
+  getRecentContextMenuImage(expectedFilePath = null) {
+    const info = this.lastContextMenuImage;
+    if (!info) return null;
+    if (Date.now() - info.timestamp > 1000) {
+      this.lastContextMenuImage = null;
+      return null;
+    }
+    if (expectedFilePath && info.file?.path !== expectedFilePath) {
+      return null;
+    }
+    return info;
+  }
+
+  /**
+   * Ensure the plugin's Image Occlusion MenuItem is ordered at the top of the menu.
+   */
+  promoteImageOcclusionMenuItem(menu) {
+    const item = menu?._myAnkiIoItem;
+    if (!item) return;
+
+    try {
+      if (typeof item.setSection === "function") {
+        item.setSection("my-anki-top");
+      } else {
+        item.section = "my-anki-top";
+      }
+
+      if (Array.isArray(menu.sections)) {
+        const sIdx = menu.sections.indexOf("my-anki-top");
+        if (sIdx > 0) {
+          menu.sections.splice(sIdx, 1);
+          menu.sections.unshift("my-anki-top");
+        } else if (sIdx === -1) {
+          menu.sections.unshift("my-anki-top");
+        }
+      }
+
+      if (Array.isArray(menu.items)) {
+        const iIdx = menu.items.indexOf(item);
+        if (iIdx > 0) {
+          menu.items.splice(iIdx, 1);
+          menu.items.unshift(item);
+        }
+      }
+    } catch (_) {}
+  }
+
+  /**
+   * Ensure the rendered DOM element of the Image Occlusion item sits first in its menu container.
+   */
+  moveImageOcclusionMenuItemDomToTop(menu) {
+    try {
+      const itemEl = menu?._myAnkiIoItem?.dom;
+      const parentEl = itemEl?.parentElement;
+      if (itemEl && parentEl && parentEl.firstElementChild !== itemEl) {
+        const prevEl = itemEl.previousElementSibling;
+        parentEl.insertBefore(itemEl, parentEl.firstElementChild);
+        if (
+          prevEl &&
+          prevEl.classList?.contains("menu-separator") &&
+          !prevEl.nextElementSibling
+        ) {
+          prevEl.remove();
+        }
+      }
+    } catch (_) {}
+  }
+
+  /**
+   * Prepend the Image Occlusion action item to an Obsidian Menu instance.
+   */
+  addImageOcclusionMenuItem(menu, file, { imageRef = null, preferKind = "image-line", cursorLine = null } = {}) {
+    menu.addItem((item) => {
+      menu._myAnkiIoItem = item;
+      item
+        .setTitle(t("Image Occlusion erstellen", "Create Image Occlusion"))
+        .setIcon("image")
+        .onClick(() => {
+          if (imageRef) {
+            this.openImageOcclusionForImageRef(file, imageRef, preferKind);
+          } else if (typeof cursorLine === "number") {
+            this.openImageOcclusionAtLine(file, cursorLine);
+          }
+        });
+    });
+    this.promoteImageOcclusionMenuItem(menu);
   }
 
   /**
@@ -5347,19 +5793,60 @@ class MyAnkiSyncPlugin extends obsidian.Plugin {
     }
   }
 
-  async collectGlobalActiveAnkiIds(markdownFiles = null) {
-    const files = markdownFiles || this.app.vault.getMarkdownFiles();
-    const globalActiveAnkiIds = new Set();
-    const commentScanRegex = /<!--\s*anki:(\d+)\s*-->/gi;
-    for (const mdFile of files) {
-      const raw = await this.app.vault.read(mdFile);
-      commentScanRegex.lastIndex = 0;
-      let m;
-      while ((m = commentScanRegex.exec(raw)) !== null) {
-        globalActiveAnkiIds.add(Number(m[1]));
+  extractFileSyncContext(rawContent, filePath, forceScan = false) {
+    const idSet = extractCommentIdsFromContent(rawContent);
+
+    const parsed = parseNote(rawContent, filePath, this.settings, {
+      forceScan
+    });
+    const hashSet = new Set();
+    if (parsed.eligible && Array.isArray(parsed.cards)) {
+      for (const card of parsed.cards) {
+        if (card.hash) {
+          hashSet.add(card.hash);
+        }
       }
     }
-    return globalActiveAnkiIds;
+    return { idSet, hashSet };
+  }
+
+  async collectVaultSyncContext(markdownFiles = null, pendingSet = null) {
+    const files = markdownFiles || this.app.vault.getMarkdownFiles();
+    const commentIdsByFile = new Map();
+    const hashesByFile = new Map();
+
+    for (const mdFile of files) {
+      const raw = await this.app.vault.read(mdFile);
+      const forceThis = Boolean(pendingSet && pendingSet.has(mdFile.path));
+      const { idSet, hashSet } = this.extractFileSyncContext(raw, mdFile.path, forceThis);
+      commentIdsByFile.set(mdFile.path, idSet);
+      hashesByFile.set(mdFile.path, hashSet);
+    }
+
+    return { commentIdsByFile, hashesByFile };
+  }
+
+  buildGlobalExclusionSets(vaultContext, excludeFilePath) {
+    const globalActiveAnkiIds = new Set();
+    const globalActiveCardHashes = new Set();
+    const otherNoteHashesByPath = new Map();
+
+    for (const [path, idSet] of vaultContext.commentIdsByFile.entries()) {
+      if (path === excludeFilePath) continue;
+      for (const id of idSet) {
+        globalActiveAnkiIds.add(id);
+      }
+    }
+
+    for (const [path, hashSet] of vaultContext.hashesByFile.entries()) {
+      if (path === excludeFilePath) continue;
+      otherNoteHashesByPath.set(path, hashSet);
+      for (const h of hashSet) {
+        globalActiveCardHashes.add(h);
+      }
+    }
+
+    return { globalActiveAnkiIds, globalActiveCardHashes, otherNoteHashesByPath };
   }
 
   async syncSingleNote(file, forceScan = false) {
@@ -5375,10 +5862,16 @@ class MyAnkiSyncPlugin extends obsidian.Plugin {
       const client = this.createAnkiClient();
       await client.ensureModels();
 
+      const pendingSet = new Set(this.settings.pendingOfflineNotes || []);
       const otherFiles = this.app.vault
         .getMarkdownFiles()
         .filter((f) => f.path !== file.path);
-      const globalActiveAnkiIds = await this.collectGlobalActiveAnkiIds(otherFiles);
+      const vaultContext = await this.collectVaultSyncContext(otherFiles, pendingSet);
+      const {
+        globalActiveAnkiIds,
+        globalActiveCardHashes,
+        otherNoteHashesByPath
+      } = this.buildGlobalExclusionSets(vaultContext, file.path);
 
       const content = await this.app.vault.read(file);
       const stats = await syncNoteWithAnki({
@@ -5387,17 +5880,21 @@ class MyAnkiSyncPlugin extends obsidian.Plugin {
         vaultName: this.app.vault.getName(),
         settings: this.settings,
         client,
-        forceScan,
+        forceScan: forceScan || pendingSet.has(file.path),
         globalActiveAnkiIds,
+        globalActiveCardHashes,
+        otherNoteHashesByPath,
         resolveMediaBase64: (ref, path) => this.resolveMediaBase64(ref, path),
         writeUpdatedNoteContent: async (newContent) => {
           await this.safeWriteUpdatedNoteContent(file, content, newContent);
         }
       });
 
-      this.settings.pendingOfflineNotes = (
-        this.settings.pendingOfflineNotes || []
-      ).filter((p) => p !== file.path);
+      if (stats.errors.length === 0) {
+        this.settings.pendingOfflineNotes = (
+          this.settings.pendingOfflineNotes || []
+        ).filter((p) => p !== file.path);
+      }
 
       await this.saveSettings();
 
@@ -5443,10 +5940,16 @@ class MyAnkiSyncPlugin extends obsidian.Plugin {
       await client.ensureModels();
 
       const markdownFiles = this.app.vault.getMarkdownFiles();
+      const existingPaths = new Set(markdownFiles.map((f) => f.path));
+      for (const p of pendingSet) {
+        if (!existingPaths.has(p)) {
+          pendingSet.delete(p);
+        }
+      }
 
-      // Collect all <!--anki:ID--> references across the vault first so moving a card
-      // between notes never triggers premature deletion regardless of file sync order.
-      const globalActiveAnkiIds = await this.collectGlobalActiveAnkiIds(markdownFiles);
+      // Collect all <!--anki:ID--> references & active card hashes across the vault first so
+      // moving a card between notes never triggers duplicate creation or premature deletion.
+      const vaultContext = await this.collectVaultSyncContext(markdownFiles, pendingSet);
 
       let totalCreated = 0;
       let totalUpdated = 0;
@@ -5458,6 +5961,13 @@ class MyAnkiSyncPlugin extends obsidian.Plugin {
       for (const file of markdownFiles) {
         const content = await this.app.vault.read(file);
         const forceThis = pendingSet.has(file.path);
+        const {
+          globalActiveAnkiIds,
+          globalActiveCardHashes,
+          otherNoteHashesByPath
+        } = this.buildGlobalExclusionSets(vaultContext, file.path);
+
+        let updatedNoteContent = content;
         const stats = await syncNoteWithAnki({
           notePath: file.path,
           content,
@@ -5466,8 +5976,11 @@ class MyAnkiSyncPlugin extends obsidian.Plugin {
           client,
           forceScan: forceThis,
           globalActiveAnkiIds,
+          globalActiveCardHashes,
+          otherNoteHashesByPath,
           resolveMediaBase64: (ref, path) => this.resolveMediaBase64(ref, path),
           writeUpdatedNoteContent: async (newContent) => {
+            updatedNoteContent = newContent;
             await this.safeWriteUpdatedNoteContent(file, content, newContent);
           }
         });
@@ -5480,6 +5993,13 @@ class MyAnkiSyncPlugin extends obsidian.Plugin {
           totalDeleted += stats.deleted;
           totalUnchanged += stats.unchanged;
           allErrors.push(...stats.errors);
+          const postSynced = this.extractFileSyncContext(
+            updatedNoteContent,
+            file.path,
+            forceThis
+          );
+          vaultContext.commentIdsByFile.set(file.path, postSynced.idSet);
+          vaultContext.hashesByFile.set(file.path, postSynced.hashSet);
         }
 
         if (stats.errors.length === 0) {

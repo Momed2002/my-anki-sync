@@ -418,7 +418,7 @@ function parseMetadata(lines) {
     }
 
     const cleaned = line
-      .replace(/`[^`]*`/g, " ")
+      .replace(/(`+)([^\n]*?[^`\n])\1(?!`)/g, " ")
       .replace(/<!--[\s\S]*?-->/g, " ");
 
     const tagRegex = /(?:^|\s)(#[a-zA-Z0-9_\-/äöüÄÖÜß.]+)/g;
@@ -441,17 +441,31 @@ function parseMetadata(lines) {
 
 /**
  * Strip <!--anki:12345--> comments from text while returning any found Anki ID.
+ * Protects fenced code blocks and inline code spans so literal comment examples stay intact.
  */
 function extractAndStripAnkiComment(text) {
+  const protectedCode = [];
+  const protect = (match) => {
+    const token = `\x00PROTECTED_COMMENT_CODE_${protectedCode.length}\x00`;
+    protectedCode.push(match);
+    return token;
+  };
+
+  let working = String(text || "")
+    .replace(/^[^\S\r\n]*(`{3,}|~{3,})[^\n]*\n[\s\S]*?^[^\S\r\n]*\1[^\S\r\n]*$/gm, protect)
+    .replace(/(`+)([^\n]*?[^`\n])\1(?!`)/g, protect);
+
   let ankiId = null;
-  const match = text.match(ANKI_ID_COMMENT_REGEX);
+  const match = working.match(ANKI_ID_COMMENT_REGEX);
   if (match) {
     ankiId = Number(match[1]);
   }
-  const cleanText = text
-    .replace(/<!--\s*anki:\d+\s*-->/gi, "")
-    .trimEnd();
-  return { cleanText, ankiId };
+  working = working.replace(/<!--\s*anki:\d+\s*-->/gi, "").trimEnd();
+  working = working.replace(
+    /\x00PROTECTED_COMMENT_CODE_(\d+)\x00/g,
+    (_, idx) => protectedCode[Number(idx)]
+  );
+  return { cleanText: working, ankiId };
 }
 
 /**
@@ -619,8 +633,8 @@ function processClozeText(text, settings) {
   };
 
   let working = text
-    .replace(/(`{3,}|~{3,})[\s\S]*?\1/g, protect)
-    .replace(/`[^`\n]+`/g, protect);
+    .replace(/^[^\S\r\n]*(`{3,}|~{3,})[^\n]*\n[\s\S]*?^[^\S\r\n]*\1[^\S\r\n]*$/gm, protect)
+    .replace(/(`+)([^\n]*?[^`\n])\1(?!`)/g, protect);
 
   let hasCloze = false;
   let nextAutoClozeNum = 1;
@@ -778,6 +792,10 @@ function parseNote(content, notePath, settings, options = {}) {
 
   const singleSep = String(settings.singleLineSeparator || "::");
   const singleRevSep = String(settings.singleLineReversedSeparator || ":::");
+  const sepCandidates = [
+    { sep: singleRevSep, type: "reversed" },
+    { sep: singleSep, type: "basic" }
+  ].sort((a, b) => b.sep.length - a.sep.length);
 
   const cards = [];
   const consumedLines = new Set();
@@ -951,10 +969,20 @@ function parseNote(content, notePath, settings, options = {}) {
               }
 
               if (!endMarker) {
+                const nextIsMultilineSep =
+                  answerLines.length > 0 &&
+                  j + 1 < lines.length &&
+                  !lineInBlock[j + 1] &&
+                  ((multilineSep && lines[j + 1].trim() === multilineSep) ||
+                    (multilineRevSep && lines[j + 1].trim() === multilineRevSep));
                 if (
                   jTrim === "" ||
                   /^\s*#{1,6}\s+/.test(jRaw) ||
-                  INLINE_DECK_DIRECTIVE_REGEX.test(jRaw)
+                  INLINE_DECK_DIRECTIVE_REGEX.test(jRaw) ||
+                  (multilineSep && jTrim === multilineSep) ||
+                  (multilineRevSep && jTrim === multilineRevSep) ||
+                  nextIsMultilineSep ||
+                  sepCandidates.some((c) => c.sep && splitSingleLineBySeparator(jRaw, c.sep))
                 ) {
                   break;
                 }
@@ -1007,14 +1035,11 @@ function parseNote(content, notePath, settings, options = {}) {
             }
           }
         }
+        blockStartLine = i + 1;
+        continue;
       }
 
       // 2. Check for Single-line Reversed (`:::`) or Single-line Basic (`::`)
-      const sepCandidates = [
-        { sep: singleRevSep, type: "reversed" },
-        { sep: singleSep, type: "basic" }
-      ].sort((a, b) => b.sep.length - a.sep.length);
-
       let matchedSingle = null;
       for (const candidate of sepCandidates) {
         if (!candidate.sep) continue;
@@ -1183,17 +1208,61 @@ function parseNote(content, notePath, settings, options = {}) {
   };
 }
 
+/**
+ * Extract all active numeric Anki IDs from `<!--anki:ID-->` comments in a Markdown document,
+ * ignoring YAML frontmatter, fenced code blocks, math blocks, and inline code spans.
+ */
+function extractCommentIdsFromContent(content) {
+  const ids = new Set();
+  const lines = String(content || "").replace(/\r\n/g, "\n").split("\n");
+  const metadata = parseMetadata(lines);
+  const startLineIdx = metadata.frontmatterEndLine >= 0 ? metadata.frontmatterEndLine + 1 : 0;
+  const { lineInBlock } = computeBlockLines(lines, startLineIdx);
+  const commentRegex = /<!--\s*anki:(\d+)\s*-->/gi;
+
+  for (let i = startLineIdx; i < lines.length; i++) {
+    if (lineInBlock[i]) continue;
+    const strippedCodeLine = lines[i].replace(/(`+)([^\n]*?[^`\n])\1(?!`)/g, " ");
+    commentRegex.lastIndex = 0;
+    let m;
+    while ((m = commentRegex.exec(strippedCodeLine)) !== null) {
+      ids.add(Number(m[1]));
+    }
+  }
+
+  return ids;
+}
+
 function stripAnkiCommentsFromContent(content) {
   const lineEnding = content.includes("\r\n") ? "\r\n" : "\n";
   const lines = content.replace(/\r\n/g, "\n").split("\n");
+  const metadata = parseMetadata(lines);
+  const startLineIdx = metadata.frontmatterEndLine >= 0 ? metadata.frontmatterEndLine + 1 : 0;
+  const { lineInBlock } = computeBlockLines(lines, startLineIdx);
   const filtered = [];
 
-  for (const line of lines) {
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    if (i < startLineIdx || lineInBlock[i]) {
+      filtered.push(line);
+      continue;
+    }
     if (/^\s*<!--\s*anki:\d+\s*-->\s*$/i.test(line)) {
       continue;
     }
     if (ANKI_ID_COMMENT_REGEX.test(line)) {
-      filtered.push(line.replace(/\s*<!--\s*anki:\d+\s*-->/gi, ""));
+      const codeSpans = [];
+      let cleanedLine = line.replace(/(`+)([^\n]*?[^`\n])\1(?!`)/g, (m) => {
+        const tok = `\x00STRIP_CODE_${codeSpans.length}\x00`;
+        codeSpans.push(m);
+        return tok;
+      });
+      cleanedLine = cleanedLine.replace(/\s*<!--\s*anki:\d+\s*-->/gi, "");
+      cleanedLine = cleanedLine.replace(
+        /\x00STRIP_CODE_(\d+)\x00/g,
+        (_, idx) => codeSpans[Number(idx)]
+      );
+      filtered.push(cleanedLine);
     } else {
       filtered.push(line);
     }
@@ -1250,6 +1319,8 @@ module.exports = {
   splitSingleLineBySeparator,
   processClozeText,
   parseNote,
+  extractAndStripAnkiComment,
+  extractCommentIdsFromContent,
   stripAnkiCommentsFromContent,
   applyAnkiIdsToNoteContent
 };

@@ -6,6 +6,8 @@ const {
   parseNote,
   applyAnkiIdsToNoteContent,
   stripAnkiCommentsFromContent,
+  extractCommentIdsFromContent,
+  safeDecodeURIComponent,
   ANKI_ID_COMMENT_REGEX
 } = require("./parser");
 const { formatMarkdownForAnki, buildObsidianSourceLink, escapeHtml } = require("./formatter");
@@ -422,7 +424,8 @@ class AnkiConnectClient {
   }
 
   async ensureModels() {
-    const existing = new Set(await this.modelNames());
+    const names = await this.modelNames();
+    const existing = new Set(Array.isArray(names) ? names : []);
     const defs = getModelDefinitions(this.settings);
     for (const def of defs) {
       if (!existing.has(def.modelName)) {
@@ -499,8 +502,13 @@ function buildAnkiNotePayload(card, noteTags, vaultName, notePath, settings) {
 
   if (card.type === "occlusion" && card.occlusion) {
     modelName = settings.occlusionModelName || "My-Anki Image Occlusion";
-    const imageFileName = card.occlusion.imageRef.split("/").pop().toLowerCase();
-    mediaRefs = [card.occlusion.imageRef];
+    const cleanOccRef = safeDecodeURIComponent(card.occlusion.imageRef)
+      .replace(/\\/g, "/")
+      .split("#")[0]
+      .split("?")[0]
+      .trim();
+    const imageFileName = cleanOccRef.split("/").pop().toLowerCase();
+    mediaRefs = cleanOccRef ? [cleanOccRef] : [];
 
     const headerFormatted = formatMarkdownForAnki(card.occlusion.header || "");
     const extraFormatted = formatMarkdownForAnki(card.occlusion.extra || "");
@@ -557,14 +565,29 @@ function buildAnkiNotePayload(card, noteTags, vaultName, notePath, settings) {
   );
 
   if (settings.syncNoteTagsToAnki && Array.isArray(noteTags)) {
-    const triggerSet = new Set(
-      (settings.flashcardTags || []).map((t) =>
-        String(t || "").trim().replace(/^#/, "").toLowerCase()
+    const excludedPrefixes = [
+      ...(settings.flashcardTags || []),
+      "deck",
+      "kategorie"
+    ]
+      .map((t) =>
+        String(t || "")
+          .trim()
+          .replace(/^#/, "")
+          .replace(/\s+/g, "_")
+          .replace(/\/+$/, "")
+          .toLowerCase()
       )
-    );
+      .filter(Boolean);
+
     for (const rawTag of noteTags) {
       const cleanTag = String(rawTag || "").trim().replace(/^#/, "").replace(/\s+/g, "_");
-      if (cleanTag && !triggerSet.has(cleanTag.toLowerCase())) {
+      if (!cleanTag) continue;
+      const lowerTag = cleanTag.toLowerCase();
+      const isExcluded = excludedPrefixes.some(
+        (prefix) => lowerTag === prefix || lowerTag.startsWith(`${prefix}/`)
+      );
+      if (!isExcluded) {
         tagSet.add(cleanTag.replace(/\//g, "::"));
       }
     }
@@ -606,7 +629,9 @@ async function syncNoteWithAnki({
   forceScan = false,
   resolveMediaBase64 = null,
   writeUpdatedNoteContent = null,
-  globalActiveAnkiIds = null
+  globalActiveAnkiIds = null,
+  globalActiveCardHashes = null,
+  otherNoteHashesByPath = null
 }) {
   const parsed = parseNote(content, notePath, settings, { forceScan });
 
@@ -656,6 +681,25 @@ async function syncNoteWithAnki({
         if (item !== keeper) {
           item.card.ankiId = null;
           item.card._hadDuplicateAnkiId = true;
+        }
+      }
+    }
+  }
+
+  // Handle cross-note copy-pasted <!--anki:ID--> vs explicit cross-note moves
+  for (const card of parsed.cards) {
+    if (card.ankiId && !prevEntries.some((e) => e.ankiId === card.ankiId)) {
+      if (globalActiveAnkiIds && globalActiveAnkiIds.has(card.ankiId)) {
+        card.ankiId = null;
+        card._hadDuplicateAnkiId = true;
+      } else {
+        for (const [otherPath, otherState] of Object.entries(settings.internalCardState)) {
+          if (otherPath === notePath || !otherState) continue;
+          for (const [entryKey, entry] of Object.entries(otherState)) {
+            if (entry && entry.ankiId === card.ankiId) {
+              delete otherState[entryKey];
+            }
+          }
         }
       }
     }
@@ -724,6 +768,32 @@ async function syncNoteWithAnki({
       if (posMatch) {
         card.ankiId = posMatch.ankiId;
         usedStateIds.add(posMatch.ankiId);
+      }
+    }
+  }
+
+  // Pass 4: Adopt card ID from another note if the card (exact content hash) moved across notes
+  for (let idx = 0; idx < parsed.cards.length; idx++) {
+    const card = parsed.cards[idx];
+    if (!card.ankiId && !card._hadDuplicateAnkiId && card.hash) {
+      let adopted = null;
+      for (const [otherPath, otherState] of Object.entries(settings.internalCardState)) {
+        if (otherPath === notePath || !otherState) continue;
+        if (otherNoteHashesByPath && otherNoteHashesByPath.get(otherPath)?.has(card.hash)) {
+          continue;
+        }
+        for (const [entryKey, entry] of Object.entries(otherState)) {
+          if (entry && entry.ankiId && !usedStateIds.has(entry.ankiId) && entry.hash === card.hash) {
+            adopted = { otherState, entryKey, ankiId: Number(entry.ankiId) };
+            break;
+          }
+        }
+        if (adopted) break;
+      }
+      if (adopted) {
+        card.ankiId = adopted.ankiId;
+        usedStateIds.add(adopted.ankiId);
+        delete adopted.otherState[adopted.entryKey];
       }
     }
   }
@@ -966,21 +1036,45 @@ async function syncNoteWithAnki({
   }
 
   // Protect cards whose <!--anki:ID--> comment still exists in the note (e.g. temporary syntax typo)
-  const rawCommentIds = new Set();
-  const rawCommentRegex = /<!--\s*anki:(\d+)\s*-->/gi;
-  let rcm;
-  while ((rcm = rawCommentRegex.exec(String(content || ""))) !== null) {
-    rawCommentIds.add(Number(rcm[1]));
-  }
+  const rawCommentIds = extractCommentIdsFromContent(content);
   for (const prevEntry of prevEntries) {
     if (
       prevEntry.ankiId &&
       !activeAnkiIds.has(prevEntry.ankiId) &&
-      !replacedAnkiIds.has(prevEntry.ankiId) &&
-      rawCommentIds.has(prevEntry.ankiId)
+      !replacedAnkiIds.has(prevEntry.ankiId)
     ) {
-      activeAnkiIds.add(prevEntry.ankiId);
-      nextNoteState[`preserved_${prevEntry.ankiId}`] = prevEntry;
+      if (rawCommentIds.has(prevEntry.ankiId)) {
+        activeAnkiIds.add(prevEntry.ankiId);
+        nextNoteState[`preserved_${prevEntry.ankiId}`] = prevEntry;
+      } else {
+        if (otherNoteHashesByPath && prevEntry.hash) {
+          // If this card moved to another note, transfer ownership to that note so ID & history stay intact
+          for (const [targetPath, targetHashes] of otherNoteHashesByPath.entries()) {
+            if (targetPath === notePath || !(targetHashes instanceof Set) || !targetHashes.has(prevEntry.hash)) {
+              continue;
+            }
+            if (!settings.internalCardState[targetPath]) {
+              settings.internalCardState[targetPath] = {};
+            }
+            const targetState = settings.internalCardState[targetPath];
+            const alreadyHasHashId = Object.values(targetState).some(
+              (e) => e && e.ankiId && e.hash === prevEntry.hash
+            );
+            if (!alreadyHasHashId) {
+              targetState[`transferred_${prevEntry.ankiId}`] = {
+                ...prevEntry,
+                cardIndex: -1
+              };
+              activeAnkiIds.add(prevEntry.ankiId);
+              break;
+            }
+          }
+        }
+        if (!activeAnkiIds.has(prevEntry.ankiId) && stats.errors.length > 0) {
+          activeAnkiIds.add(prevEntry.ankiId);
+          nextNoteState[`preserved_${prevEntry.ankiId}`] = prevEntry;
+        }
+      }
     }
   }
 
@@ -995,20 +1089,24 @@ async function syncNoteWithAnki({
       }
     }
 
-    const orphanedIds = Array.from(
-      new Set(
-        prevEntries
-          .map((e) => e.ankiId)
-          .filter(
-            (id) =>
-              id &&
-              !activeAnkiIds.has(id) &&
-              !replacedAnkiIds.has(id) &&
-              !otherNotesActiveIds.has(id) &&
-              !(globalActiveAnkiIds && globalActiveAnkiIds.has(id))
-          )
-      )
-    );
+    const orphanedEntries = [];
+    const seenOrphanIds = new Set();
+    for (const e of prevEntries) {
+      if (
+        e.ankiId &&
+        !activeAnkiIds.has(e.ankiId) &&
+        !replacedAnkiIds.has(e.ankiId) &&
+        !otherNotesActiveIds.has(e.ankiId) &&
+        !(globalActiveAnkiIds && globalActiveAnkiIds.has(e.ankiId)) &&
+        !(globalActiveCardHashes && e.hash && globalActiveCardHashes.has(e.hash))
+      ) {
+        if (!seenOrphanIds.has(e.ankiId)) {
+          seenOrphanIds.add(e.ankiId);
+          orphanedEntries.push(e);
+        }
+      }
+    }
+    const orphanedIds = orphanedEntries.map((e) => e.ankiId);
 
     if (orphanedIds.length > 0) {
       try {
@@ -1016,6 +1114,9 @@ async function syncNoteWithAnki({
         stats.deleted += orphanedIds.length;
       } catch (err) {
         stats.errors.push(`Fehler beim Löschen entfernter Karten: ${err.message}`);
+        for (const entry of orphanedEntries) {
+          nextNoteState[`preserved_${entry.ankiId}`] = entry;
+        }
       }
     }
   }
@@ -1023,7 +1124,7 @@ async function syncNoteWithAnki({
   settings.internalCardState[notePath] = nextNoteState;
 
   if (writeUpdatedNoteContent) {
-    if (settings.idStorageMode === "internal") {
+    if (settings.idStorageMode === "internal" && stats.errors.length === 0) {
       if (ANKI_ID_COMMENT_REGEX.test(content)) {
         const cleanedContent = stripAnkiCommentsFromContent(content);
         if (cleanedContent !== content) {
