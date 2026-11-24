@@ -24,16 +24,43 @@ function normalizeTag(tag) {
  * @param {string[]} [prefixParts]
  * @returns {string}
  */
+function unwrapMatchingQuotes(str) {
+  const s = String(str || "").trim();
+  if (s.length >= 2 && s.startsWith('"') && s.endsWith('"')) {
+    try {
+      const parsed = JSON.parse(s);
+      if (typeof parsed === "string") return parsed;
+    } catch (_) {}
+    return null;
+  }
+  if (s.length >= 2 && s.startsWith("'") && s.endsWith("'")) {
+    const inner = s.slice(1, -1);
+    if (!/(?:^|[^'])'(?:[^']|$)/.test(inner)) {
+      return inner.replace(/''/g, "'");
+    }
+    return null;
+  }
+  return s;
+}
+
 function normalizeDeckString(rawDeck, prefixParts = []) {
-  const cleaned = String(rawDeck || "")
+  let cleaned = String(rawDeck || "")
     .replace(/<!--[\s\S]*?-->/g, "")
-    .trim()
-    .replace(/^["']|["']$/g, "");
+    .replace(/[\r\n\x00]+/g, " ")
+    .trim();
+  const unwrapped = unwrapMatchingQuotes(cleaned);
+  if (unwrapped !== null) {
+    cleaned = unwrapped.trim();
+  }
   if (!cleaned) return "";
 
   const parts = cleaned
     .split(/::|\s*->\s*|\s*\/\s*|\s*>\s*/)
-    .map((s) => s.trim().replace(/^["']|["']$/g, "").trim())
+    .map((s) => {
+      const t = s.trim();
+      const partUnwrapped = unwrapMatchingQuotes(t);
+      return (partUnwrapped !== null ? partUnwrapped : t).trim();
+    })
     .filter(Boolean);
 
   return [...prefixParts, ...parts].join("::");
@@ -48,17 +75,20 @@ function normalizeDeckString(rawDeck, prefixParts = []) {
 function extractDeckFromTag(rawTag, settings) {
   if (!rawTag) return null;
   const trimmed = String(rawTag).trim();
-  const lower = normalizeTag(trimmed);
+  const normalizedTrimmed = trimmed.startsWith("#") ? trimmed : `#${trimmed}`;
+  const lower = normalizeTag(normalizedTrimmed);
 
   const baseTags = [
     ...(settings.flashcardTags || []).map(normalizeTag),
     "#deck",
     "#kategorie"
-  ].filter(Boolean);
+  ]
+    .filter(Boolean)
+    .sort((a, b) => b.length - a.length);
 
   for (const baseTag of baseTags) {
     if (lower.startsWith(baseTag + "/")) {
-      const subPath = trimmed.replace(/^#?[^/]+\//, "");
+      const subPath = normalizedTrimmed.slice(baseTag.length + 1);
       const subParts = subPath
         .split("/")
         .map((s) => {
@@ -178,7 +208,7 @@ function resolveDeckName(notePath, settings, noteMeta = {}) {
 
   // 5. Fallback to defaultDeck
   const fallback = String(settings.defaultDeck || "Default").trim() || "Default";
-  if (prefixParts.length > 0 && fallback === "Default") {
+  if (prefixParts.length > 0 && (fallback === "Default" || fallback === "Standard")) {
     return prefixParts.join("::");
   }
   return prefixParts.length > 0 ? [...prefixParts, fallback].join("::") : fallback;
@@ -203,7 +233,11 @@ function isPathIgnored(notePath, settings) {
     .filter(Boolean);
 
   for (const ignored of ignoredList) {
-    const ignoredLower = ignored.toLowerCase().replace(/\\/g, "/");
+    const ignoredLower = ignored
+      .toLowerCase()
+      .replace(/\\/g, "/")
+      .replace(/^\/+|\/+$/g, "");
+    if (!ignoredLower) continue;
     if (
       normalizedPath.toLowerCase().startsWith(ignoredLower + "/") ||
       folderSegments.some((seg) => seg.toLowerCase() === ignoredLower)

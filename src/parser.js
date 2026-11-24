@@ -19,6 +19,7 @@ const {
 const ANKI_ID_COMMENT_REGEX = /<!--\s*anki:(\d+)\s*-->/i;
 const ANKI_COMMENT_LINE_REGEX = /^\s*<!--\s*anki:(\d+)\s*-->\s*$/i;
 const INLINE_DECK_DIRECTIVE_REGEX = /^\s*(?:@?deck|kategorie|anki-deck)\s*:(?!:)\s*(.+)$/i;
+const INLINE_MATH_REGEX = /(^|[^\\$])\$([^\s$][^\n$]*?[^\s\\$]|[^\s\\$])\$(?!\d)/g;
 
 /**
  * Pure-JS 64-bit FNV-1a / dual-32-bit hash for cross-platform (Desktop + iOS/Android Mobile) compatibility.
@@ -220,24 +221,33 @@ function parseOcclusionBlock(rawBody, defaultMode = "hide-all") {
  */
 function serializeOcclusionBlock({ imageRef, header = "", extra = "", mode = "hide-all", rects = [] }) {
   const cleanRef = String(imageRef || "")
+    .replace(/[\r\n\x00]+/g, " ")
     .trim()
     .replace(/^!?\[\[|\]\]$/g, "")
     .split("|")[0]
+    .replace(/[\[\]]/g, "")
     .trim();
+  const sanitizeMetaLine = (val) =>
+    String(val || "")
+      .replace(/[\r\n\x00]+/g, " ")
+      .replace(/(?:~~~|```)/g, "")
+      .trim();
+  const cleanHeader = sanitizeMetaLine(header);
+  const cleanExtra = sanitizeMetaLine(extra);
   const out = [
     "~~~anki-occlusion",
     `image: ![[${cleanRef}]]`
   ];
-  if (header && header.trim()) {
-    out.push(`header: ${header.trim()}`);
+  if (cleanHeader) {
+    out.push(`header: ${cleanHeader}`);
   }
-  if (extra && extra.trim()) {
-    out.push(`extra: ${extra.trim()}`);
+  if (cleanExtra) {
+    out.push(`extra: ${cleanExtra}`);
   }
   out.push(`mode: ${mode === "hide-one" ? "hide-one" : "hide-all"}`);
   for (let i = 0; i < rects.length; i++) {
     const r = rects[i];
-    const cNum = r.clozeNum || i + 1;
+    const cNum = Math.max(1, Math.floor(Number(r.clozeNum) || i + 1));
     const shapeKey = r.shape === "ellipse" ? "ellipse" : "rect";
     out.push(
       `${shapeKey}: c${cNum}, left=${clamp01(r.left).toFixed(4)}, top=${clamp01(r.top).toFixed(4)}, width=${clamp01(r.width).toFixed(4)}, height=${clamp01(r.height).toFixed(4)}`
@@ -304,11 +314,14 @@ function computeBlockLines(lines, startIdx = 0) {
       continue;
     }
 
-    if (trimmed.startsWith("$$") && (trimmed === "$$" || !trimmed.slice(2).includes("$$"))) {
-      if (!inMathBlock) {
+    if (!inMathBlock) {
+      if (trimmed.startsWith("$$") && (trimmed === "$$" || !trimmed.slice(2).includes("$$"))) {
         inMathBlock = true;
         mathStartLine = i;
-      } else {
+        continue;
+      }
+    } else {
+      if (/(?:^|[^\\])\$\$/.test(trimmed)) {
         for (let k = mathStartLine; k <= i; k++) {
           lineInBlock[k] = true;
         }
@@ -330,10 +343,43 @@ function computeBlockLines(lines, startIdx = 0) {
 }
 
 /**
+ * Validate that a `#tag` token is a valid Obsidian tag (cannot be purely numeric like `#1` or `#2026`).
+ * @param {string} rawTag
+ * @returns {boolean}
+ */
+function isValidObsidianTag(rawTag) {
+  const s = String(rawTag || "").trim();
+  if (!s.startsWith("#") || s.length <= 1) return false;
+  return /[a-zA-Z_äöüÄÖÜß]/.test(s.slice(1));
+}
+
+/**
+ * Decode a single YAML scalar string, handling JSON-escaped double quotes and YAML single-quote escaping.
+ * @param {string} rawValue
+ * @returns {string}
+ */
+function parseYamlScalar(rawValue) {
+  const trimmed = String(rawValue || "").trim();
+  if (!trimmed) return "";
+  if (trimmed.length >= 2 && trimmed.startsWith('"') && trimmed.endsWith('"')) {
+    try {
+      const parsed = JSON.parse(trimmed);
+      if (typeof parsed === "string") return parsed;
+    } catch (_) {}
+    return trimmed.slice(1, -1);
+  }
+  if (trimmed.length >= 2 && trimmed.startsWith("'") && trimmed.endsWith("'")) {
+    return trimmed.slice(1, -1).replace(/''/g, "'");
+  }
+  return trimmed;
+}
+
+/**
  * Parse YAML frontmatter, inline tags, and top-level deck directives from a markdown document.
  */
 function parseMetadata(lines) {
   const tags = new Set();
+  const frontmatterTags = new Set();
   let frontmatterDeck = null;
   let firstInlineDeck = null;
   let frontmatterEndLine = -1;
@@ -357,7 +403,7 @@ function parseMetadata(lines) {
         /^(?:deck|kategorie|category|anki-deck|ankiDeck)\s*:\s*(.+)$/i
       );
       if (deckMatch) {
-        frontmatterDeck = deckMatch[1].trim().replace(/^["']|["']$/g, "");
+        frontmatterDeck = parseYamlScalar(deckMatch[1]);
         inTagsList = false;
         continue;
       }
@@ -372,19 +418,23 @@ function parseMetadata(lines) {
           const items = rest
             .slice(1, -1)
             .split(",")
-            .map((s) => s.trim().replace(/^["']|["']$/g, ""))
+            .map((s) => parseYamlScalar(s))
             .filter(Boolean);
           for (const item of items) {
-            tags.add(item.startsWith("#") ? item : `#${item}`);
+            const norm = item.startsWith("#") ? item : `#${item}`;
+            tags.add(norm);
+            frontmatterTags.add(norm);
           }
         } else {
           inTagsList = false;
           const items = rest
             .split(/[,\s]+/)
-            .map((s) => s.trim().replace(/^["']|["']$/g, ""))
+            .map((s) => parseYamlScalar(s))
             .filter(Boolean);
           for (const item of items) {
-            tags.add(item.startsWith("#") ? item : `#${item}`);
+            const norm = item.startsWith("#") ? item : `#${item}`;
+            tags.add(norm);
+            frontmatterTags.add(norm);
           }
         }
         continue;
@@ -393,9 +443,11 @@ function parseMetadata(lines) {
       if (inTagsList) {
         const listMatch = rawLine.match(/^\s*-\s+(.+)$/);
         if (listMatch) {
-          const val = listMatch[1].trim().replace(/^["']|["']$/g, "");
+          const val = parseYamlScalar(listMatch[1]);
           if (val) {
-            tags.add(val.startsWith("#") ? val : `#${val}`);
+            const norm = val.startsWith("#") ? val : `#${val}`;
+            tags.add(norm);
+            frontmatterTags.add(norm);
           }
           continue;
         } else if (/^\S+\s*:/.test(rawLine)) {
@@ -417,15 +469,13 @@ function parseMetadata(lines) {
       firstInlineDeck = inlineDeckMatch[1].trim();
     }
 
-    const cleaned = line
-      .replace(/(`+)([^\n]*?[^`\n])\1(?!`)/g, " ")
-      .replace(/<!--[\s\S]*?-->/g, " ");
+    const cleaned = stripInlineCodeSpans(line).replace(/<!--[\s\S]*?-->/g, " ");
 
     const tagRegex = /(?:^|\s)(#[a-zA-Z0-9_\-/äöüÄÖÜß.]+)/g;
     let m;
     while ((m = tagRegex.exec(cleaned)) !== null) {
       const rawTag = m[1].replace(/\.+$/, "");
-      if (rawTag.length > 1) {
+      if (isValidObsidianTag(rawTag)) {
         tags.add(rawTag);
       }
     }
@@ -434,9 +484,78 @@ function parseMetadata(lines) {
   return {
     frontmatterEndLine,
     tags: Array.from(tags),
+    frontmatterTags: Array.from(frontmatterTags),
     frontmatterDeck,
     firstInlineDeck
   };
+}
+
+/**
+ * Replace matched inline code spans in a single line with placeholders while leaving
+ * unmatched backticks literal.
+ */
+function protectInlineCodeInLine(line, protectedSpans, tokenPrefix) {
+  const ranges = findInlineCodeRanges(line);
+  if (ranges.length === 0) return line;
+  let out = "";
+  let pos = 0;
+  for (const [start, end] of ranges) {
+    out += line.slice(pos, start);
+    const token = `\x00${tokenPrefix}_${protectedSpans.length}\x00`;
+    protectedSpans.push(line.slice(start, end));
+    out += token;
+    pos = end;
+  }
+  out += line.slice(pos);
+  return out;
+}
+
+/**
+ * Protect closed fenced code blocks and matched inline code spans in text.
+ */
+function protectCodeInText(text, tokenPrefix) {
+  const protectedSpans = [];
+  const rawLines = String(text || "").split("\n");
+  const outLines = [];
+
+  let inFence = false;
+  let fenceChar = "";
+  let fenceLen = 0;
+  let fenceStartIdx = -1;
+
+  for (let i = 0; i < rawLines.length; i++) {
+    const line = rawLines[i];
+    if (!inFence) {
+      const openMatch = line.match(/^[ \t]*(`{3,}|~{3,})[ \t]*([^\r\n]*)$/);
+      if (openMatch) {
+        inFence = true;
+        fenceChar = openMatch[1][0];
+        fenceLen = openMatch[1].length;
+        fenceStartIdx = i;
+        continue;
+      }
+      outLines.push(protectInlineCodeInLine(line, protectedSpans, tokenPrefix));
+    } else {
+      const closeMatch = line.match(/^[ \t]*(`{3,}|~{3,})[ \t]*\r?$/);
+      if (closeMatch && closeMatch[1][0] === fenceChar && closeMatch[1].length >= fenceLen) {
+        const token = `\x00${tokenPrefix}_${protectedSpans.length}\x00`;
+        protectedSpans.push(rawLines.slice(fenceStartIdx, i + 1).join("\n"));
+        outLines.push(token);
+        inFence = false;
+        fenceChar = "";
+        fenceLen = 0;
+        fenceStartIdx = -1;
+      }
+    }
+  }
+
+  if (inFence && fenceStartIdx >= 0) {
+    for (let k = fenceStartIdx; k < rawLines.length; k++) {
+      outLines.push(protectInlineCodeInLine(rawLines[k], protectedSpans, tokenPrefix));
+    }
+  }
+
+  return { working: outLines.join("\n"), protectedSpans };
 }
 
 /**
@@ -444,17 +563,12 @@ function parseMetadata(lines) {
  * Protects fenced code blocks and inline code spans so literal comment examples stay intact.
  */
 function extractAndStripAnkiComment(text) {
-  const protectedCode = [];
-  const protect = (match) => {
-    const token = `\x00PROTECTED_COMMENT_CODE_${protectedCode.length}\x00`;
-    protectedCode.push(match);
-    return token;
-  };
+  const { working: protectedText, protectedSpans } = protectCodeInText(
+    text,
+    "PROTECTED_COMMENT_CODE"
+  );
 
-  let working = String(text || "")
-    .replace(/^[^\S\r\n]*(`{3,}|~{3,})[^\n]*\n[\s\S]*?^[^\S\r\n]*\1[^\S\r\n]*$/gm, protect)
-    .replace(/(`+)([^\n]*?[^`\n])\1(?!`)/g, protect);
-
+  let working = protectedText;
   let ankiId = null;
   const match = working.match(ANKI_ID_COMMENT_REGEX);
   if (match) {
@@ -463,7 +577,10 @@ function extractAndStripAnkiComment(text) {
   working = working.replace(/<!--\s*anki:\d+\s*-->/gi, "").trimEnd();
   working = working.replace(
     /\x00PROTECTED_COMMENT_CODE_(\d+)\x00/g,
-    (_, idx) => protectedCode[Number(idx)]
+    (m, idx) => {
+      const n = Number(idx);
+      return n >= 0 && n < protectedSpans.length ? protectedSpans[n] : m;
+    }
   );
   return { cleanText: working, ankiId };
 }
@@ -492,11 +609,12 @@ function consumeTrailingCommentLines(lines, afterLineIdx, lineInBlock, consumedL
 }
 
 /**
- * Find the last unblocked line in [startLine, endLine] containing an `<!--anki:ID-->` comment.
+ * Find the last unblocked line in [startLine, endLine] containing an `<!--anki:ID-->` comment
+ * outside inline code spans.
  */
 function findInlineCommentLine(lines, lineInBlock, startLine, endLine) {
   for (let k = endLine; k >= startLine; k--) {
-    if (!lineInBlock[k] && ANKI_ID_COMMENT_REGEX.test(lines[k])) {
+    if (!lineInBlock[k] && ANKI_ID_COMMENT_REGEX.test(stripInlineCodeSpans(lines[k]))) {
       return k;
     }
   }
@@ -538,53 +656,188 @@ function findInlineCodeRanges(line) {
 }
 
 /**
+ * Replace matched inline code spans in a line with spaces (preserving string length/indices).
+ * @param {string} line
+ * @returns {string}
+ */
+function stripInlineCodeSpans(line) {
+  const ranges = findInlineCodeRanges(line);
+  if (ranges.length === 0) return line;
+  let out = "";
+  let pos = 0;
+  for (const [start, end] of ranges) {
+    out += line.slice(pos, start) + " ".repeat(end - start);
+    pos = end;
+  }
+  out += line.slice(pos);
+  return out;
+}
+
+/**
+ * Replace the first match of `regex` occurring outside inline code spans.
+ */
+function replaceFirstOutsideInlineCode(line, regex, replacement) {
+  const ranges = findInlineCodeRanges(line);
+  const singleRegex = new RegExp(regex.source, regex.flags.replace(/g/g, ""));
+  if (ranges.length === 0) {
+    return line.replace(singleRegex, replacement);
+  }
+  let out = "";
+  let pos = 0;
+  let replaced = false;
+  for (const [start, end] of ranges) {
+    const seg = line.slice(pos, start);
+    if (!replaced && singleRegex.test(seg)) {
+      out += seg.replace(singleRegex, replacement);
+      replaced = true;
+    } else {
+      out += seg;
+    }
+    out += line.slice(start, end);
+    pos = end;
+  }
+  const tail = line.slice(pos);
+  if (!replaced && singleRegex.test(tail)) {
+    out += tail.replace(singleRegex, replacement);
+  } else {
+    out += tail;
+  }
+  return out;
+}
+
+/**
+ * Find matched `{{...}}` brace ranges outside inline code spans; unclosed `{{` stays unpaired.
+ */
+function findCurlyBraceRanges(line, codeRanges) {
+  const stack = [];
+  const ranges = [];
+  let codeIdx = 0;
+
+  for (let i = 0; i < line.length - 1; i++) {
+    while (codeIdx < codeRanges.length && i >= codeRanges[codeIdx][1]) {
+      codeIdx++;
+    }
+    if (
+      codeIdx < codeRanges.length &&
+      i >= codeRanges[codeIdx][0] &&
+      i < codeRanges[codeIdx][1]
+    ) {
+      i = codeRanges[codeIdx][1] - 1;
+      continue;
+    }
+
+    if (line[i] === "{" && line[i + 1] === "{") {
+      stack.push(i);
+      i++;
+    } else if (line[i] === "}" && line[i + 1] === "}") {
+      if (stack.length > 0) {
+        const start = stack.pop();
+        ranges.push([start, i + 2]);
+      }
+      i++;
+    }
+  }
+  return ranges;
+}
+
+/**
+ * Find matched inline `$...$` / `$$...$$` math ranges outside inline code spans.
+ */
+function findInlineMathRanges(line, codeRanges) {
+  let clean = line;
+  if (codeRanges.length > 0) {
+    let out = "";
+    let pos = 0;
+    for (const [start, end] of codeRanges) {
+      out += line.slice(pos, start) + " ".repeat(end - start);
+      pos = end;
+    }
+    clean = out + line.slice(pos);
+  }
+
+  const ranges = [];
+  const blockMathRe = /\$\$([\s\S]+?)\$\$/g;
+  let bm;
+  const maskedChars = clean.split("");
+  while ((bm = blockMathRe.exec(clean)) !== null) {
+    const start = bm.index;
+    const end = bm.index + bm[0].length;
+    ranges.push([start, end]);
+    for (let k = start; k < end; k++) maskedChars[k] = " ";
+  }
+
+  const forInline = maskedChars.join("");
+  const inlineMathRe = new RegExp(INLINE_MATH_REGEX.source, INLINE_MATH_REGEX.flags);
+  let im;
+  while ((im = inlineMathRe.exec(forInline)) !== null) {
+    const start = im.index + im[1].length;
+    const end = im.index + im[0].length;
+    ranges.push([start, end]);
+  }
+
+  return ranges;
+}
+
+function mergeRanges(ranges) {
+  if (ranges.length <= 1) return ranges;
+  const sorted = [...ranges].sort((a, b) => a[0] - b[0] || a[1] - b[1]);
+  const merged = [sorted[0]];
+  for (let i = 1; i < sorted.length; i++) {
+    const prev = merged[merged.length - 1];
+    const curr = sorted[i];
+    if (curr[0] <= prev[1]) {
+      if (curr[1] > prev[1]) prev[1] = curr[1];
+    } else {
+      merged.push(curr);
+    }
+  }
+  return merged;
+}
+
+/**
  * Split a single line by a separator (`:::` or `::`) ONLY when the separator is:
  * - NOT inside inline code (`...`)
- * - NOT inside Anki/curly cloze braces (`{{...}}`)
+ * - NOT inside matched Anki/curly cloze braces (`{{...}}`)
+ * - NOT inside inline math (`$...$`)
  */
 function splitSingleLineBySeparator(line, separator) {
   if (!separator) return null;
 
   const codeRanges = findInlineCodeRanges(line);
-  let codeRangeIdx = 0;
-  let curlyDepth = 0;
+  const curlyRanges = findCurlyBraceRanges(line, codeRanges);
+  const mathRanges = findInlineMathRanges(line, codeRanges);
+  const protectedRanges = mergeRanges([...codeRanges, ...curlyRanges, ...mathRanges]);
+  const isUniformCharSep =
+    separator.length > 0 && [...separator].every((c) => c === separator[0]);
+
+  let protIdx = 0;
 
   for (let i = 0; i <= line.length - separator.length; i++) {
-    while (codeRangeIdx < codeRanges.length && i >= codeRanges[codeRangeIdx][1]) {
-      codeRangeIdx++;
+    while (protIdx < protectedRanges.length && i >= protectedRanges[protIdx][1]) {
+      protIdx++;
     }
     if (
-      codeRangeIdx < codeRanges.length &&
-      i >= codeRanges[codeRangeIdx][0] &&
-      i < codeRanges[codeRangeIdx][1]
+      protIdx < protectedRanges.length &&
+      i >= protectedRanges[protIdx][0] &&
+      i < protectedRanges[protIdx][1]
     ) {
-      i = codeRanges[codeRangeIdx][1] - 1;
+      i = protectedRanges[protIdx][1] - 1;
       continue;
     }
-
-    const ch = line[i];
-
-    if (ch === "{" && line[i + 1] === "{") {
-      curlyDepth++;
-      i++;
-      continue;
-    }
-    if (ch === "}" && line[i + 1] === "}") {
-      if (curlyDepth > 0) curlyDepth--;
-      i++;
-      continue;
-    }
-    if (curlyDepth > 0) continue;
 
     if (line.startsWith(separator, i)) {
-      const firstChar = separator[0];
-      const lastChar = separator[separator.length - 1];
-      const prevChar = i > 0 ? line[i - 1] : "";
-      const nextChar =
-        i + separator.length < line.length ? line[i + separator.length] : "";
-
-      if (prevChar === firstChar || nextChar === lastChar) {
+      if (protectedRanges.some(([s, e]) => i < e && i + separator.length > s)) {
         continue;
+      }
+
+      if (isUniformCharSep) {
+        const sepChar = separator[0];
+        const prevChar = i > 0 ? line[i - 1] : "";
+        const nextChar =
+          i + separator.length < line.length ? line[i + separator.length] : "";
+        if (prevChar === sepChar || nextChar === sepChar) {
+          continue;
+        }
       }
 
       const front = line.slice(0, i).trim();
@@ -607,55 +860,100 @@ function compileCustomClozePattern(patternStr) {
     /^(.*?)\[123(\S*?)\]answer\[(\S*?)hint\](.+?)$/
   );
   if (structMatch) {
-    const prefix = escapeRegExp(structMatch[1]);
+    const rawPrefix = structMatch[1];
     const idSep = escapeRegExp(structMatch[2]);
     const hintSep = escapeRegExp(structMatch[3]);
     const rawSuffix = structMatch[4];
-    const suffix = rawSuffix === "}}" ? "\\}\\}(?!\\})" : escapeRegExp(rawSuffix);
-    const bodyExpr =
-      structMatch[1] === "{{" && rawSuffix === "}}"
-        ? "(?:(?!\\{\\{)[^\\n])+?"
-        : "[\\s\\S]+?";
-    return new RegExp(
-      `${prefix}(?:(\\d+)${idSep})?(${bodyExpr})(?:${hintSep}([^\\n]+?))?${suffix}`,
+
+    let prefix = escapeRegExp(rawPrefix);
+    let suffix = escapeRegExp(rawSuffix);
+    let bodyExpr = "[\\s\\S]+?";
+    let hintExpr = "[^\\n]+?";
+    let boundaryChar = "";
+
+    if (rawPrefix === "**" && rawSuffix === "**") {
+      prefix = "\\*\\*(?!\\*)";
+      bodyExpr = "[^\\n*]+?";
+      hintExpr = "[^\\n*]+?";
+      suffix = "\\*\\*(?!\\*)";
+      boundaryChar = "*";
+    } else if (rawPrefix === "==" && rawSuffix === "==") {
+      prefix = "==(?!=)";
+      bodyExpr = "(?:(?!==)[^\\n])+?";
+      hintExpr = "(?:(?!==)[^\\n])+?";
+      suffix = "==(?!=)";
+      boundaryChar = "=";
+    } else if (rawPrefix === "{{" && rawSuffix === "}}") {
+      bodyExpr = "(?:(?!\\{\\{)[^\\n])+?";
+      hintExpr = "(?:(?!\\{\\{)[^\\n])+?";
+      suffix = "\\}\\}(?!\\})";
+    }
+
+    const regex = new RegExp(
+      `${prefix}(?:(\\d+)${idSep})?(${bodyExpr})(?:${hintSep}(${hintExpr}))?${suffix}`,
       "g"
     );
+    if (boundaryChar) {
+      regex._boundaryChar = boundaryChar;
+    }
+    return regex;
   }
   return null;
 }
 
 function processClozeText(text, settings) {
-  const protectedSpans = [];
-  const protect = (match) => {
-    const token = `\x00PROTECTED_CODE_${protectedSpans.length}\x00`;
-    protectedSpans.push(match);
-    return token;
-  };
-
-  let working = text
-    .replace(/^[^\S\r\n]*(`{3,}|~{3,})[^\n]*\n[\s\S]*?^[^\S\r\n]*\1[^\S\r\n]*$/gm, protect)
-    .replace(/(`+)([^\n]*?[^`\n])\1(?!`)/g, protect);
+  const cleanInput = String(text || "").replace(/\x00/g, "");
+  const { working: codeProtected, protectedSpans } = protectCodeInText(
+    cleanInput,
+    "PROTECTED_CODE"
+  );
+  let working = codeProtected;
 
   let hasCloze = false;
   let nextAutoClozeNum = 1;
 
   const existingAnkiClozes = [];
-  working = working.replace(/\{\{c(\d+)::((?:(?!\{\{)[\s\S])+?)\}\}(?!\})/g, (match, numStr) => {
-    hasCloze = true;
-    const num = Number(numStr);
-    if (num >= nextAutoClozeNum) {
-      nextAutoClozeNum = num + 1;
+  working = working.replace(
+    /\{\{c([1-9]\d*)::((?:(?!\{\{)[\s\S])+?)\}\}(?!\})/g,
+    (match, numStr) => {
+      hasCloze = true;
+      const num = Number(numStr);
+      if (num >= nextAutoClozeNum) {
+        nextAutoClozeNum = num + 1;
+      }
+      const token = `\x00ANKI_CLOZE_${existingAnkiClozes.length}\x00`;
+      existingAnkiClozes.push(match);
+      return token;
     }
-    const token = `\x00ANKI_CLOZE_${existingAnkiClozes.length}\x00`;
-    existingAnkiClozes.push(match);
+  );
+
+  // Protect block math and inline math so LaTeX braces like `$\frac{{a}}{{b}}$` are never turned into clozes,
+  // while outer clozes like `{{$2^{10}$}}` still match cleanly.
+  const protectedMath = [];
+  working = working.replace(/\$\$([\s\S]+?)\$\$/g, (match) => {
+    const token = `\x00PROTECTED_MATH_${protectedMath.length}\x00`;
+    protectedMath.push(match);
     return token;
+  });
+  working = working.replace(INLINE_MATH_REGEX, (fullMatch, prefix) => {
+    const token = `\x00PROTECTED_MATH_${protectedMath.length}\x00`;
+    protectedMath.push(fullMatch.slice(prefix.length));
+    return `${prefix}${token}`;
   });
 
   const makeAnkiCloze = (idStr, answer, hint) => {
     const cleanAnswer = String(answer || "").trim();
     if (!cleanAnswer) return null;
     hasCloze = true;
-    const cNum = idStr ? Number(idStr) : nextAutoClozeNum++;
+    let cNum;
+    if (idStr !== undefined && idStr !== null && idStr !== "") {
+      cNum = Math.max(1, Number(idStr) || 1);
+      if (cNum >= nextAutoClozeNum) {
+        nextAutoClozeNum = cNum + 1;
+      }
+    } else {
+      cNum = nextAutoClozeNum++;
+    }
     const cleanHint = hint ? String(hint).trim() : "";
     const replacement = cleanHint
       ? `{{c${cNum}::${cleanAnswer}::${cleanHint}}}`
@@ -664,6 +962,15 @@ function processClozeText(text, settings) {
     existingAnkiClozes.push(replacement);
     return token;
   };
+
+  // Protect runs of 3+ asterisks/equals (e.g. `***bold italic***` or `===`) so `**` / `==` clozes
+  // cannot start or end inside them.
+  const protectedMultiDelims = [];
+  working = working.replace(/\*{3,}|={3,}/g, (match) => {
+    const token = `\x00PROTECTED_DELIM_${protectedMultiDelims.length}\x00`;
+    protectedMultiDelims.push(match);
+    return token;
+  });
 
   const customPatterns = Array.isArray(settings.clozePatterns)
     ? settings.clozePatterns
@@ -676,7 +983,11 @@ function processClozeText(text, settings) {
 
     const regex = compileCustomClozePattern(patStr);
     if (regex) {
-      working = working.replace(regex, (fullMatch, idStr, answer, hint) => {
+      const boundaryChar = regex._boundaryChar || "";
+      working = working.replace(regex, (fullMatch, idStr, answer, hint, offset, str) => {
+        if (boundaryChar && offset > 0 && str[offset - 1] === boundaryChar) {
+          return fullMatch;
+        }
         const res = makeAnkiCloze(idStr, answer, hint);
         return res !== null ? res : fullMatch;
       });
@@ -685,8 +996,11 @@ function processClozeText(text, settings) {
 
   if (settings.convertHighlightsToClozes) {
     working = working.replace(
-      /==(?:(\d+);;)?([\s\S]+?)(?:;;([^\n=]+?))?==/g,
-      (fullMatch, idStr, answer, hint) => {
+      /==(?!=)(?:(\d+);;)?((?:(?!==)[^\n])+?)(?:;;((?:(?!==)[^\n])+?))?==(?!=)/g,
+      (fullMatch, idStr, answer, hint, offset, str) => {
+        if (offset > 0 && str[offset - 1] === "=") {
+          return fullMatch;
+        }
         const res = makeAnkiCloze(idStr, answer, hint);
         return res !== null ? res : fullMatch;
       }
@@ -695,8 +1009,11 @@ function processClozeText(text, settings) {
 
   if (settings.convertBoldTextToClozes) {
     working = working.replace(
-      /\*\*(?:(\d+);;)?([^\n*]+?)(?:;;([^\n*]+?))?\*\*/g,
-      (fullMatch, idStr, answer, hint) => {
+      /\*\*(?!\*)(?:(\d+);;)?([^\n*]+?)(?:;;([^\n*]+?))?\*\*(?!\*)/g,
+      (fullMatch, idStr, answer, hint, offset, str) => {
+        if (offset > 0 && str[offset - 1] === "*") {
+          return fullMatch;
+        }
         const res = makeAnkiCloze(idStr, answer, hint);
         return res !== null ? res : fullMatch;
       }
@@ -713,13 +1030,124 @@ function processClozeText(text, settings) {
     );
   }
 
-  working = working.replace(/\x00ANKI_CLOZE_(\d+)\x00/g, (_, idx) => existingAnkiClozes[Number(idx)]);
-  working = working.replace(/\x00PROTECTED_CODE_(\d+)\x00/g, (_, idx) => protectedSpans[Number(idx)]);
+  const safeGet = (arr, idx) => {
+    const n = Number(idx);
+    return n >= 0 && n < arr.length ? arr[n] : "";
+  };
+  for (let pass = 0; pass < 10; pass++) {
+    const prev = working;
+    working = working
+      .replace(/\x00ANKI_CLOZE_(\d+)\x00/g, (_, idx) => safeGet(existingAnkiClozes, idx))
+      .replace(/\x00PROTECTED_DELIM_(\d+)\x00/g, (_, idx) => safeGet(protectedMultiDelims, idx))
+      .replace(/\x00PROTECTED_MATH_(\d+)\x00/g, (_, idx) => safeGet(protectedMath, idx))
+      .replace(/\x00PROTECTED_CODE_(\d+)\x00/g, (_, idx) => safeGet(protectedSpans, idx));
+    if (working === prev) break;
+  }
 
   return { hasCloze, convertedText: working };
 }
 
+function getExcludedTagPrefixes(settings) {
+  return [
+    ...(settings.flashcardTags || []),
+    "#deck",
+    "#kategorie"
+  ]
+    .map((t) =>
+      String(t || "")
+        .trim()
+        .replace(/^#/, "")
+        .replace(/\/+$/, "")
+        .toLowerCase()
+    )
+    .filter(Boolean);
+}
+
+function isExcludedTriggerTag(rawTag, excludedPrefixes) {
+  const lower = String(rawTag || "").replace(/^#/, "").toLowerCase();
+  return excludedPrefixes.some(
+    (prefix) => lower === prefix || lower.startsWith(`${prefix}/`)
+  );
+}
+
+/**
+ * Extract valid non-trigger Obsidian `#tags` from card text (ignoring code, math, and HTML comments),
+ * and strip trailing standalone card tags from the end of the text when remaining content stays non-empty.
+ */
+function extractInlineTagsFromText(text, settings) {
+  const raw = String(text || "").replace(/\x00/g, "");
+  if (!raw.includes("#")) {
+    return { tags: [], cleanText: raw };
+  }
+
+  const { working: codeProtected, protectedSpans } = protectCodeInText(
+    raw,
+    "CARD_TAG_CODE"
+  );
+  const maskedExtras = [];
+  let masked = codeProtected
+    .replace(/\$\$([\s\S]+?)\$\$/g, (m) => {
+      const tok = `\x00CARD_TAG_EXTRA_${maskedExtras.length}\x00`;
+      maskedExtras.push(m);
+      return tok;
+    })
+    .replace(INLINE_MATH_REGEX, (m, prefix) => {
+      const tok = `\x00CARD_TAG_EXTRA_${maskedExtras.length}\x00`;
+      maskedExtras.push(m.slice(prefix.length));
+      return `${prefix}${tok}`;
+    })
+    .replace(/<!--[\s\S]*?-->/g, (m) => {
+      const tok = `\x00CARD_TAG_EXTRA_${maskedExtras.length}\x00`;
+      maskedExtras.push(m);
+      return tok;
+    });
+
+  const excludedPrefixes = getExcludedTagPrefixes(settings);
+  const foundTags = new Set();
+  const tagRegex = /(?:^|\s)(#[a-zA-Z0-9_\-/äöüÄÖÜß.]+)/g;
+  let m;
+  while ((m = tagRegex.exec(masked)) !== null) {
+    const rawTag = m[1].replace(/\.+$/, "");
+    if (isValidObsidianTag(rawTag) && !isExcludedTriggerTag(rawTag, excludedPrefixes)) {
+      foundTags.add(rawTag);
+    }
+  }
+
+  if (foundTags.size > 0) {
+    const singleTrailingTagRe = /(?:^|[ \t\n]+)(#[a-zA-Z0-9_\-/äöüÄÖÜß.]+)[ \t]*$/;
+    while (true) {
+      const tm = masked.match(singleTrailingTagRe);
+      if (!tm) break;
+      const rawTok = tm[1];
+      const cleanTok = rawTok.replace(/\.+$/, "");
+      if (
+        rawTok !== cleanTok ||
+        !isValidObsidianTag(cleanTok) ||
+        isExcludedTriggerTag(cleanTok, excludedPrefixes)
+      ) {
+        break;
+      }
+      const candidate = masked.slice(0, tm.index).trimEnd();
+      if (candidate.trim().length === 0) break;
+      masked = candidate;
+    }
+  }
+
+  let restored = masked
+    .replace(/\x00CARD_TAG_EXTRA_(\d+)\x00/g, (_, idx) => {
+      const n = Number(idx);
+      return n >= 0 && n < maskedExtras.length ? maskedExtras[n] : "";
+    })
+    .replace(/\x00CARD_TAG_CODE_(\d+)\x00/g, (_, idx) => {
+      const n = Number(idx);
+      return n >= 0 && n < protectedSpans.length ? protectedSpans[n] : "";
+    });
+
+  return { tags: Array.from(foundTags), cleanText: restored };
+}
+
 function stripTriggerTagsFromCardText(text, settings) {
+  const cleanInput = String(text || "").replace(/\x00/g, "");
   const triggerTags = [
     ...(settings.flashcardTags || []),
     "#deck",
@@ -729,12 +1157,21 @@ function stripTriggerTagsFromCardText(text, settings) {
     .filter(Boolean)
     .map((t) => (t.startsWith("#") ? t : `#${t}`));
 
-  let result = text;
+  const { working, protectedSpans } = protectCodeInText(
+    cleanInput,
+    "STRIP_TRIGGER_CODE"
+  );
+
+  let result = working;
   for (const tag of triggerTags) {
     const escaped = escapeRegExp(tag);
     const regex = new RegExp(`(?:^|[ \\t]+)${escaped}(?:\\/[a-zA-Z0-9_\\-äöüÄÖÜß./]*)?(?=\\s|$)`, "gim");
     result = result.replace(regex, "");
   }
+  result = result.replace(/\x00STRIP_TRIGGER_CODE_(\d+)\x00/g, (_, idx) => {
+    const n = Number(idx);
+    return n >= 0 && n < protectedSpans.length ? protectedSpans[n] : "";
+  });
   return result.trim();
 }
 
@@ -752,7 +1189,7 @@ function parseNote(content, notePath, settings, options = {}) {
 
   const baseDeckName = resolveDeckName(notePath, settings, {
     frontmatterDeck: metadata.frontmatterDeck,
-    inlineDeck: metadata.firstInlineDeck,
+    inlineDeck: null,
     matchedFlashcardTag: eligibility.matchedTag,
     allTags: metadata.tags
   });
@@ -839,11 +1276,24 @@ function parseNote(content, notePath, settings, options = {}) {
           lineInBlock,
           consumedLines
         );
+        const occHeaderTags = extractInlineTagsFromText(parsedOcclusion.header, settings);
+        const occExtraTags = extractInlineTagsFromText(parsedOcclusion.extra, settings);
+        const occTags = Array.from(new Set([...occHeaderTags.tags, ...occExtraTags.tags]));
+        const occCleaned =
+          occTags.length > 0
+            ? {
+                ...parsedOcclusion,
+                header: occHeaderTags.cleanText,
+                extra: occExtraTags.cleanText
+              }
+            : parsedOcclusion;
+
         cards.push({
           type: "occlusion",
-          front: parsedOcclusion.header || `Bildverdeckung (${parsedOcclusion.imageRef})`,
-          back: parsedOcclusion.extra || `${parsedOcclusion.rects.length} Verdeckung(en)`,
-          occlusion: parsedOcclusion,
+          front: occCleaned.header || `Bildverdeckung (${occCleaned.imageRef})`,
+          back: occCleaned.extra || `${occCleaned.rects.length} Verdeckung(en)`,
+          tags: occTags,
+          occlusion: occCleaned,
           context: getHeadingContext(),
           deckName: currentDeckName,
           startLine: ob.startLine,
@@ -852,8 +1302,8 @@ function parseNote(content, notePath, settings, options = {}) {
           ankiId: trailing.ankiId,
           hash: computeCardHash(
             "occlusion",
-            `${parsedOcclusion.imageRef}|${parsedOcclusion.header}|${parsedOcclusion.ankiOcclusionText}`,
-            parsedOcclusion.extra
+            `${occCleaned.imageRef}|${occCleaned.header}|${occCleaned.ankiOcclusionText}`,
+            occCleaned.extra
           )
         });
         i = trailing.lastCommentLine;
@@ -994,9 +1444,21 @@ function parseNote(content, notePath, settings, options = {}) {
           }
 
           if (answerLines.length > 0) {
-            const rawFront = stripTriggerTagsFromCardText(questionLines.join("\n"), settings);
+            const rawFrontWithCheck = extractAndStripAnkiComment(questionLines.join("\n"));
+            const rawFrontNoTrigger = stripTriggerTagsFromCardText(
+              rawFrontWithCheck.cleanText,
+              settings
+            );
+            const frontTagRes = extractInlineTagsFromText(rawFrontNoTrigger, settings);
+            const rawFront = frontTagRes.cleanText.trim();
+
             const rawBackWithCheck = extractAndStripAnkiComment(answerLines.join("\n"));
-            const rawBack = stripTriggerTagsFromCardText(rawBackWithCheck.cleanText, settings);
+            const rawBackNoTrigger = stripTriggerTagsFromCardText(
+              rawBackWithCheck.cleanText,
+              settings
+            );
+            const backTagRes = extractInlineTagsFromText(rawBackNoTrigger, settings);
+            const rawBack = backTagRes.cleanText.trim();
 
             if (rawFront && rawBack) {
               const trailing = consumeTrailingCommentLines(
@@ -1009,18 +1471,24 @@ function parseNote(content, notePath, settings, options = {}) {
                 consumedLines.add(k);
               }
 
+              const inlineAnkiId =
+                rawBackWithCheck.ankiId !== null
+                  ? rawBackWithCheck.ankiId
+                  : rawFrontWithCheck.ankiId;
+              const foundAnkiId =
+                trailing.ankiId !== null ? trailing.ankiId : inlineAnkiId;
+
               let idCommentLine = trailing.idCommentLine;
-              if (idCommentLine === null && rawBackWithCheck.ankiId !== null) {
-                idCommentLine = findInlineCommentLine(lines, lineInBlock, i + 1, aEnd);
+              if (idCommentLine === null && foundAnkiId !== null) {
+                idCommentLine = findInlineCommentLine(lines, lineInBlock, qStart, aEnd);
               }
 
-              const foundAnkiId =
-                trailing.ankiId !== null ? trailing.ankiId : rawBackWithCheck.ankiId;
               const type = isReversed ? "reversed" : "basic";
               cards.push({
                 type,
                 front: rawFront,
                 back: rawBack,
+                tags: Array.from(new Set([...frontTagRes.tags, ...backTagRes.tags])),
                 context: getHeadingContext(usedHeadingLine),
                 deckName: currentDeckName,
                 startLine: qStart,
@@ -1052,12 +1520,17 @@ function parseNote(content, notePath, settings, options = {}) {
 
       if (matchedSingle) {
         const frontExtracted = extractAndStripAnkiComment(matchedSingle.front);
-        const frontClean = stripTriggerTagsFromCardText(
+        const frontNoTrigger = stripTriggerTagsFromCardText(
           frontExtracted.cleanText,
           settings
         );
+        const frontTagRes = extractInlineTagsFromText(frontNoTrigger, settings);
+        const frontClean = frontTagRes.cleanText.trim();
+
         const backExtracted = extractAndStripAnkiComment(matchedSingle.back);
-        const backClean = stripTriggerTagsFromCardText(backExtracted.cleanText, settings);
+        const backNoTrigger = stripTriggerTagsFromCardText(backExtracted.cleanText, settings);
+        const backTagRes = extractInlineTagsFromText(backNoTrigger, settings);
+        const backClean = backTagRes.cleanText.trim();
 
         if (frontClean && backClean) {
           const trailing = consumeTrailingCommentLines(
@@ -1083,6 +1556,7 @@ function parseNote(content, notePath, settings, options = {}) {
             type: matchedSingle.type,
             front: frontClean,
             back: backClean,
+            tags: Array.from(new Set([...frontTagRes.tags, ...backTagRes.tags])),
             context: getHeadingContext(),
             deckName: currentDeckName,
             startLine: i,
@@ -1100,6 +1574,9 @@ function parseNote(content, notePath, settings, options = {}) {
   }
 
   // 3. Second Pass: Check remaining unconsumed blocks/paragraphs for Cloze Deletions
+  const clozeHeadingStack = [];
+  let headingCursor = startLineIdx;
+
   let pStart = startLineIdx;
   while (pStart < lines.length) {
     if (consumedLines.has(pStart)) {
@@ -1135,27 +1612,29 @@ function parseNote(content, notePath, settings, options = {}) {
       pEnd++;
     }
 
-    const currentHeadings = [];
-    for (let hIdx = startLineIdx; hIdx < pStart; hIdx++) {
-      if (!lineInBlock[hIdx]) {
-        const hm = lines[hIdx].match(/^\s*(#{1,6})\s+(.+)$/);
+    while (headingCursor < pStart) {
+      if (!lineInBlock[headingCursor]) {
+        const hm = lines[headingCursor].match(/^\s*(#{1,6})\s+(.+)$/);
         if (hm) {
           const lvl = hm[1].length;
           const ttl = hm[2].trim();
           while (
-            currentHeadings.length > 0 &&
-            currentHeadings[currentHeadings.length - 1].level >= lvl
+            clozeHeadingStack.length > 0 &&
+            clozeHeadingStack[clozeHeadingStack.length - 1].level >= lvl
           ) {
-            currentHeadings.pop();
+            clozeHeadingStack.pop();
           }
-          currentHeadings.push({ level: lvl, title: ttl });
+          clozeHeadingStack.push({ level: lvl, title: ttl });
         }
       }
+      headingCursor++;
     }
 
     const rawBlock = lines.slice(pStart, pEnd + 1).join("\n");
     const strippedComment = extractAndStripAnkiComment(rawBlock);
-    const cleanedBlock = stripTriggerTagsFromCardText(strippedComment.cleanText, settings);
+    const noTriggerBlock = stripTriggerTagsFromCardText(strippedComment.cleanText, settings);
+    const blockTagRes = extractInlineTagsFromText(noTriggerBlock, settings);
+    const cleanedBlock = blockTagRes.cleanText.trim();
 
     if (cleanedBlock) {
       const clozeRes = processClozeText(cleanedBlock, settings);
@@ -1176,7 +1655,7 @@ function parseNote(content, notePath, settings, options = {}) {
         const contextParts = settings.includeHeadingContext
           ? [
               ...(noteBasename ? [noteBasename] : []),
-              ...currentHeadings.map((h) => h.title)
+              ...clozeHeadingStack.map((h) => h.title)
             ]
           : [];
 
@@ -1184,6 +1663,7 @@ function parseNote(content, notePath, settings, options = {}) {
           type: "cloze",
           front: clozeRes.convertedText,
           back: "",
+          tags: blockTagRes.tags,
           context: contextParts.join(settings.contextSeparator || " > "),
           deckName: lineDeckMap[pStart] || baseDeckName,
           startLine: pStart,
@@ -1200,10 +1680,32 @@ function parseNote(content, notePath, settings, options = {}) {
 
   cards.sort((a, b) => a.startLine - b.startLine);
 
+  // Build note-level tags from YAML frontmatter + non-card lines so card-specific inline tags
+  // stay scoped to their own card without leaking onto sibling cards.
+  const cardLineSet = new Set();
+  for (const c of cards) {
+    for (let ln = c.startLine; ln <= c.endLine; ln++) {
+      cardLineSet.add(ln);
+    }
+  }
+  const noteLevelTagSet = new Set(metadata.frontmatterTags || []);
+  for (let i = startLineIdx; i < lines.length; i++) {
+    if (lineInBlock[i] || cardLineSet.has(i)) continue;
+    const cleaned = stripInlineCodeSpans(lines[i]).replace(/<!--[\s\S]*?-->/g, " ");
+    const tagRegex = /(?:^|\s)(#[a-zA-Z0-9_\-/äöüÄÖÜß.]+)/g;
+    let m;
+    while ((m = tagRegex.exec(cleaned)) !== null) {
+      const rawTag = m[1].replace(/\.+$/, "");
+      if (isValidObsidianTag(rawTag)) {
+        noteLevelTagSet.add(rawTag);
+      }
+    }
+  }
+
   return {
     eligible: true,
-    deckName: currentDeckName,
-    noteTags: metadata.tags,
+    deckName: cards.length > 0 ? cards[0].deckName : currentDeckName,
+    noteTags: Array.from(noteLevelTagSet),
     cards
   };
 }
@@ -1222,7 +1724,7 @@ function extractCommentIdsFromContent(content) {
 
   for (let i = startLineIdx; i < lines.length; i++) {
     if (lineInBlock[i]) continue;
-    const strippedCodeLine = lines[i].replace(/(`+)([^\n]*?[^`\n])\1(?!`)/g, " ");
+    const strippedCodeLine = stripInlineCodeSpans(lines[i]);
     commentRegex.lastIndex = 0;
     let m;
     while ((m = commentRegex.exec(strippedCodeLine)) !== null) {
@@ -1250,17 +1752,16 @@ function stripAnkiCommentsFromContent(content) {
     if (/^\s*<!--\s*anki:\d+\s*-->\s*$/i.test(line)) {
       continue;
     }
-    if (ANKI_ID_COMMENT_REGEX.test(line)) {
+    if (ANKI_ID_COMMENT_REGEX.test(stripInlineCodeSpans(line))) {
       const codeSpans = [];
-      let cleanedLine = line.replace(/(`+)([^\n]*?[^`\n])\1(?!`)/g, (m) => {
-        const tok = `\x00STRIP_CODE_${codeSpans.length}\x00`;
-        codeSpans.push(m);
-        return tok;
-      });
+      let cleanedLine = protectInlineCodeInLine(line, codeSpans, "STRIP_CODE");
       cleanedLine = cleanedLine.replace(/\s*<!--\s*anki:\d+\s*-->/gi, "");
       cleanedLine = cleanedLine.replace(
         /\x00STRIP_CODE_(\d+)\x00/g,
-        (_, idx) => codeSpans[Number(idx)]
+        (m, idx) => {
+          const n = Number(idx);
+          return n >= 0 && n < codeSpans.length ? codeSpans[n] : m;
+        }
       );
       filtered.push(cleanedLine);
     } else {
@@ -1288,16 +1789,25 @@ function applyAnkiIdsToNoteContent(content, cardIdUpdates, settings) {
 
     if (card.idCommentLine !== null && card.idCommentLine < lines.length) {
       const targetLine = lines[card.idCommentLine];
-      if (ANKI_ID_COMMENT_REGEX.test(targetLine)) {
-        lines[card.idCommentLine] = targetLine.replace(ANKI_ID_COMMENT_REGEX, commentTag);
+      if (ANKI_ID_COMMENT_REGEX.test(stripInlineCodeSpans(targetLine))) {
+        lines[card.idCommentLine] = replaceFirstOutsideInlineCode(
+          targetLine,
+          ANKI_ID_COMMENT_REGEX,
+          commentTag
+        );
       } else {
         lines[card.idCommentLine] = `${targetLine.trimEnd()} ${commentTag}`;
       }
     } else if (settings.commentOnSameLine && card.startLine === card.endLine) {
-      if (ANKI_ID_COMMENT_REGEX.test(lines[card.endLine])) {
-        lines[card.endLine] = lines[card.endLine].replace(ANKI_ID_COMMENT_REGEX, commentTag);
+      const targetLine = lines[card.endLine];
+      if (ANKI_ID_COMMENT_REGEX.test(stripInlineCodeSpans(targetLine))) {
+        lines[card.endLine] = replaceFirstOutsideInlineCode(
+          targetLine,
+          ANKI_ID_COMMENT_REGEX,
+          commentTag
+        );
       } else {
-        lines[card.endLine] = `${lines[card.endLine].trimEnd()} ${commentTag}`;
+        lines[card.endLine] = `${targetLine.trimEnd()} ${commentTag}`;
       }
     } else {
       lines.splice(card.endLine + 1, 0, commentTag);
@@ -1310,7 +1820,9 @@ function applyAnkiIdsToNoteContent(content, cardIdUpdates, settings) {
 module.exports = {
   ANKI_ID_COMMENT_REGEX,
   INLINE_DECK_DIRECTIVE_REGEX,
+  INLINE_MATH_REGEX,
   safeDecodeURIComponent,
+  findInlineCodeRanges,
   computeBlockLines,
   computeCardHash,
   parseOcclusionBlock,

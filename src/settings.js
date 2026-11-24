@@ -3,21 +3,13 @@
  */
 
 const DEFAULT_SETTINGS = {
-  // AnkiConnect Connection (Desktop & Homeserver)
+  // AnkiConnect Connection (Desktop only; Mobile/Tablet runs in authoring & preview mode)
   ankiConnectUrl: "http://127.0.0.1:8765",
   ankiConnectApiKey: "",
 
-  // Mobile / Tablet & Remote Sync Settings
-  // "desktop"    = Standard lokales AnkiConnect am PC (127.0.0.1:8765)
-  // "homeserver" = AnkiConnect über Heimserver- / PC-IP im Netzwerk
-  // "ankidroid"  = Android (AnkiDroid / Mobile IP / Offline-Queue)
-  // "ankimobile" = iPad / iOS (AnkiMobile URL-Scheme / Mobile IP / Offline-Queue)
-  syncTarget: "desktop",
-  mobileSyncMode: "homeserver", // "homeserver" | "ankidroid" | "ankimobile"
-  mobileServerIp: "", // Freies Feld für IP-Adresse im Mobile-/Heimserver-Modus (z. B. "192.168.178.50" oder "192.168.178.50:8765")
-  ankiMobileProfile: "Benutzer 1",
   enableOfflineQueue: true,
   autoSyncOnStartup: false,
+  autoSyncAnkiWeb: false,
   pendingOfflineNotes: [],
 
   // Note Type Names in Anki
@@ -28,13 +20,13 @@ const DEFAULT_SETTINGS = {
   defaultOcclusionMode: "hide-all", // "hide-all" (oi=1) | "hide-one" (oi=0)
 
   deleteOrphanedCards: true,
+  massDeleteConfirmThreshold: 5,
   uploadMedia: true,
 
   // Deck Categorization Mode
   // "manual" = user defines deck via YAML (`deck:`), inline `deck: ...`, or subtags (`#anki/Deck/Subdeck`)
   // "folder" = automatic deck from folder structure
   deckMode: "manual",
-  folderBasedDecks: false,
   defaultDeck: "Standard",
   deckPrefix: "",
   convertTagUnderscoresToSpaces: true,
@@ -84,6 +76,7 @@ const DEFAULT_SETTINGS = {
   includeObsidianLink: false,
   defaultAnkiTags: ["obsidian"],
   syncNoteTagsToAnki: true,
+  syncTagRemovals: true,
 
   // Internal state persisted in data.json
   internalCardState: {}

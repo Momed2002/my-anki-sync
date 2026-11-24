@@ -115,17 +115,18 @@
    ========================================================================= */
 
 .modal.my-anki-io-modal {
-  width: 86vw;
+  width: min(94vw, 980px);
   max-width: 980px;
   padding: 16px 20px;
 }
 
 .my-anki-io-topbar {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
-  gap: 12px;
-  margin-bottom: 12px;
+  gap: 8px 12px;
+  margin-bottom: 10px;
   padding: 6px 10px;
   background: var(--background-secondary);
   border: 1px solid var(--background-modifier-border);
@@ -134,6 +135,7 @@
 
 .my-anki-io-tools-left {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 6px;
 }
@@ -189,12 +191,57 @@
 /* Small grouped box with title "Aufdecken" */
 .my-anki-io-groupbox {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 8px;
   border: 1px solid var(--background-modifier-border);
   background: var(--background-primary);
   border-radius: 7px;
   padding: 4px 10px;
+}
+
+.my-anki-io-mode-select {
+  height: 28px;
+  font-size: 0.82em;
+  padding: 2px 6px;
+}
+
+.my-anki-io-meta-details {
+  margin: 0 0 10px 0;
+  border: 1px solid var(--background-modifier-border);
+  border-radius: 7px;
+  padding: 6px 10px;
+  background: var(--background-secondary);
+  font-size: 0.88em;
+}
+
+.my-anki-io-meta-details summary {
+  cursor: pointer;
+  font-weight: 600;
+  color: var(--text-muted);
+}
+
+.my-anki-io-meta-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+  gap: 10px;
+  margin-top: 8px;
+}
+
+.my-anki-io-meta-field {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.my-anki-io-meta-field label {
+  font-size: 0.82em;
+  color: var(--text-muted);
+  font-weight: 600;
+}
+
+.my-anki-io-meta-field input {
+  width: 100%;
 }
 
 .my-anki-io-groupbox-title {
@@ -332,6 +379,11 @@
   z-index: 10;
 }
 
+.my-anki-io-shape.is-group-highlighted {
+  outline: 2.5px dashed #0969da;
+  outline-offset: 2px;
+}
+
 .my-anki-io-shape.is-revealed {
   opacity: 0.12;
 }
@@ -348,13 +400,22 @@
 
 .my-anki-io-handle {
   position: absolute;
-  width: 10px;
-  height: 10px;
+  width: 12px;
+  height: 12px;
   background: #ffffff;
   border: 2px solid #e53935;
   border-radius: 50%;
   z-index: 12;
   display: none;
+}
+
+.my-anki-io-handle::before {
+  content: "";
+  position: absolute;
+  top: -7px;
+  left: -7px;
+  right: -7px;
+  bottom: -7px;
 }
 
 .my-anki-io-shape.is-selected .my-anki-io-handle {
@@ -388,8 +449,159 @@
 
 .my-anki-io-embed-bar {
   display: flex;
+  flex-wrap: wrap;
   justify-content: space-between;
   align-items: center;
+  gap: 8px;
   margin-bottom: 8px;
   font-size: 0.85em;
+}
+
+/* Preview Modal & Mass Delete Confirmation */
+.modal.my-anki-preview-modal {
+  width: min(92vw, 760px);
+  max-width: 760px;
+}
+
+.my-anki-preview-top-row {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 8px;
+}
+
+.my-anki-preview-summary {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  font-size: 0.88em;
+}
+
+.my-anki-modal-card-badges {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.my-anki-status-pill {
+  display: inline-block;
+  padding: 2px 7px;
+  border-radius: 4px;
+  font-size: 0.76em;
+  font-weight: 600;
+  background: var(--background-modifier-hover);
+  color: var(--text-normal);
+}
+
+.my-anki-status-pill.is-new,
+.my-anki-status-pill.is-eligible {
+  background: rgba(22, 163, 74, 0.16);
+  color: #16a34a;
+}
+
+.my-anki-status-pill.is-updated,
+.my-anki-status-pill.is-ineligible {
+  background: rgba(217, 119, 6, 0.16);
+  color: #d97706;
+}
+
+.my-anki-status-pill.is-unchanged {
+  background: var(--background-modifier-hover);
+  color: var(--text-muted);
+}
+
+.my-anki-status-pill.is-delete {
+  background: rgba(220, 38, 38, 0.16);
+  color: #dc2626;
+}
+
+.my-anki-preview-context {
+  font-size: 0.78em;
+  color: var(--text-muted);
+  margin-bottom: 4px;
+  padding-bottom: 3px;
+  border-bottom: 1px solid var(--background-modifier-border);
+}
+
+.my-anki-preview-html {
+  margin-top: 2px;
+  line-height: 1.5;
+  white-space: normal;
+}
+
+.my-anki-preview-cloze {
+  font-weight: 700;
+  color: var(--interactive-accent);
+  background: rgba(9, 105, 218, 0.1);
+  padding: 0 4px;
+  border-radius: 3px;
+}
+
+.my-anki-preview-thumb {
+  display: block;
+  max-width: 100%;
+  max-height: 180px;
+  width: auto;
+  height: auto;
+  margin: 6px 0;
+  border-radius: 4px;
+}
+
+.my-anki-preview-tags {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  margin-top: 6px;
+}
+
+.my-anki-preview-tags .my-anki-code-pill {
+  margin-left: 0;
+}
+
+.my-anki-warning-box {
+  background: rgba(220, 38, 38, 0.1);
+  border: 1px solid rgba(220, 38, 38, 0.35);
+  border-radius: 7px;
+  padding: 10px 12px;
+  margin: 10px 0;
+  font-size: 0.9em;
+}
+
+.my-anki-delete-preview-list {
+  margin: 6px 0 0 18px;
+  padding: 0;
+  font-size: 0.9em;
+}
+
+.my-anki-preview-html table {
+  border-collapse: collapse;
+  width: 100%;
+  margin: 6px 0;
+}
+
+.my-anki-preview-html th,
+.my-anki-preview-html td {
+  border: 1px solid var(--background-modifier-border);
+  padding: 4px 8px;
+}
+
+.my-anki-preview-html blockquote {
+  margin: 6px 0;
+  padding: 4px 10px;
+  border-left: 3px solid var(--text-muted);
+}
+
+.my-anki-preview-html .my-anki-callout {
+  margin: 6px 0;
+  padding: 6px 10px;
+  border-radius: 6px;
+  border-left: 3px solid var(--interactive-accent);
+  background: var(--background-primary-alt);
+}
+
+.my-anki-preview-html .my-anki-callout-title {
+  font-weight: 700;
 }
