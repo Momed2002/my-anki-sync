@@ -3,7 +3,7 @@ const assert = require("node:assert/strict");
 const Module = require("node:module");
 
 const { DEFAULT_SETTINGS } = require("../src/settings");
-const { resolveDeckName, normalizeDeckString, extractDeckFromTag, isPathIgnored } = require("../src/deckResolver");
+const { resolveDeckName, normalizeDeckString, extractDeckFromTag, isPathIgnored, checkNoteEligibility } = require("../src/deckResolver");
 const {
   computeBlockLines,
   parseNote,
@@ -22,6 +22,7 @@ const {
   AnkiConnectClient,
   buildAnkiNotePayload,
   normalizeHostToAnkiUrl,
+  sanitizeUrlForDisplay,
   resolveAnkiConnectUrl,
   syncNoteWithAnki,
   cleanupDeletedNoteState,
@@ -2047,6 +2048,7 @@ test("Sync Stability: deferredDeletions + Pass-4 cross-note adoption, legacy str
   };
   let MyAnkiSyncPlugin;
   try {
+    delete require.cache[require.resolve("../src/plugin")];
     MyAnkiSyncPlugin = require("../src/plugin");
   } finally {
     Module._load = origLoad;
@@ -2087,4 +2089,504 @@ test("Sync Stability: deferredDeletions + Pass-4 cross-note adoption, legacy str
   );
   assert.equal(delOut.deleted, 1);
   assert.deepEqual(actualDeleted, [502]);
+});
+
+test("Regression Fixes: parser, formatter, deckResolver, ankiConnect, and plugin lifecycle", async () => {
+  const settings = cloneSettings();
+
+  // 1. CommonMark backtick inline code span at line start (```code``` :: answer)
+  const backtickCardNote = `#anki
+\`\`\`code\`\`\` :: Antwort auf Inline-Code
+Nächste Frage :: Nächste Antwort
+`;
+  const parsedBacktick = parseNote(backtickCardNote, "Backtick.md", settings);
+  assert.equal(parsedBacktick.cards.length, 2);
+  assert.equal(parsedBacktick.cards[0].front, "```code```");
+  assert.equal(parsedBacktick.cards[0].back, "Antwort auf Inline-Code");
+  assert.equal(parsedBacktick.cards[1].front, "Nächste Frage");
+
+  const fmtBacktick = formatMarkdownForAnki("```code``` und normaler Text");
+  assert.equal(
+    fmtBacktick.html,
+    '<code class="my-anki-inline-code">code</code> und normaler Text'
+  );
+
+  // 2. LaTeX line break `\\$$` closes multi-line math blocks properly while `\$$` stays escaped
+  const latexBreakNote = `#anki
+$$
+a = 1 \\\\
+b = 2 \\\\$$
+
+Karte nach LaTeX-Umbruch :: Antwort
+`;
+  const parsedLatexBreak = parseNote(latexBreakNote, "LatexBreak.md", settings);
+  assert.equal(parsedLatexBreak.cards.length, 1);
+  assert.equal(parsedLatexBreak.cards[0].front, "Karte nach LaTeX-Umbruch");
+
+  // 3. Existing Anki cloze wrapping LaTeX braces {{c1::$\frac{{a}}{{b}}$}} is NOT double-wrapped
+  const clozeMath = processClozeText("Bruch: {{c1::$\\frac{{a}}{{b}}$}}", settings);
+  assert.deepEqual(clozeMath, {
+    hasCloze: true,
+    convertedText: "Bruch: {{c1::$\\frac{{a}}{{b}}$}}"
+  });
+
+  // 4. Empty custom cloze prefix / non-string clozePatterns entry safety
+  const badClozeSettings = cloneSettings({
+    clozePatterns: ["[123;;]answer[;;hint]}}", 42, null]
+  });
+  const safeCloze = processClozeText("Test ==ok==", badClozeSettings);
+  assert.deepEqual(safeCloze, { hasCloze: true, convertedText: "Test {{c1::ok}}" });
+
+  // 5. UTF-8 BOM frontmatter, YAML key with spaces after tags, inline math #tag masking, whitespace separator fallback
+  const bomNote = `\uFEFF---
+tags:
+  - anki
+my deck key: ignored
+deck: Uni -> Informatik
+---
+Formel $x_{#a} + #1$ und Text
+
+Frage :: Antwort
+`;
+  const wsSepSettings = cloneSettings({
+    singleLineSeparator: "   ",
+    singleLineReversedSeparator: "\t"
+  });
+  const parsedBom = parseNote(bomNote, "Bom.md", wsSepSettings);
+  assert.equal(parsedBom.eligible, true);
+  assert.equal(parsedBom.deckName, "Uni::Informatik");
+  assert.equal(parsedBom.noteTags.includes("#a"), false);
+  assert.equal(parsedBom.cards.length, 1);
+  assert.equal(parsedBom.cards[0].front, "Frage");
+
+  // 6. checkNoteEligibility with empty tag entries returns exact matching matchedTag & deckPrefix/defaultDeck normalization
+  const elig = checkNoteEligibility("Note.md", ["", null, "#anki/Mathe"], settings);
+  assert.deepEqual(elig, { eligible: true, matchedTag: "#anki/Mathe" });
+
+  const normDeckSettings = cloneSettings({
+    deckPrefix: "Uni -> Semester 3",
+    defaultDeck: "Basis / Karten"
+  });
+  assert.equal(resolveDeckName("Note.md", normDeckSettings, {}), "Uni::Semester 3::Basis::Karten");
+  assert.equal(isPathIgnored("/Templates/Test.md", settings), true);
+
+  // 7. Underscore emphasis inside clozes while keeping snake_case intact
+  const clozeEmphHtml = formatMarkdownForAnki(
+    "{{c1::_kursiv_}} und {{c2::__fett__}} sowie snake_case_name"
+  ).html;
+  assert.equal(
+    clozeEmphHtml,
+    "{{c1::<em>kursiv</em>}} und {{c2::<strong>fett</strong>}} sowie snake_case_name"
+  );
+
+  // 8. AnkiConnectClient rejects {} / [] non-RPC responses and masks credentials in error messages
+  assert.equal(
+    sanitizeUrlForDisplay("http://user:secret@127.0.0.1:8765/"),
+    "http://***:***@127.0.0.1:8765"
+  );
+  const badRpcClient = new AnkiConnectClient(cloneSettings(), async () => ({}));
+  await assert.rejects(() => badRpcClient.version(), /Ungültige Antwort von AnkiConnect/);
+  const arrRpcClient = new AnkiConnectClient(cloneSettings(), async () => []);
+  await assert.rejects(() => arrRpcClient.version(), /Ungültige Antwort von AnkiConnect/);
+  const credFailClient = new AnkiConnectClient(
+    cloneSettings({ ankiConnectUrl: "http://alice:hunter2@127.0.0.1:8765" }),
+    async () => {
+      throw new Error("ECONNREFUSED");
+    }
+  );
+  await assert.rejects(
+    () => credFailClient.version(),
+    (err) => !err.message.includes("hunter2") && err.message.includes("***:***@127.0.0.1:8765")
+  );
+
+  // 9. syncNoteWithAnki preserves otherState on notesInfo failure & doesn't mutate payload.fields when fieldsMatchExisting is false
+  const { computeCardHash } = require("../src/parser");
+  const movedHash = computeCardHash("basic", "Moved Q", "Moved A");
+  const stateFailSettings = cloneSettings({ idStorageMode: "internal" });
+  stateFailSettings.internalCardState["Source.md"] = {
+    card_0: { ankiId: 4444, hash: movedHash, front: "Moved Q", back: "Moved A", cardIndex: 0 }
+  };
+  await assert.rejects(
+    () =>
+      syncNoteWithAnki({
+        notePath: "Target.md",
+        content: "#anki\nMoved Q :: Moved A\n",
+        vaultName: "Vault",
+        settings: stateFailSettings,
+        client: createMockClient(
+          {},
+          {
+            notesInfo: async () => {
+              throw new Error("Network down");
+            }
+          }
+        )
+      }),
+    /Network down/
+  );
+  assert.ok(stateFailSettings.internalCardState["Source.md"].card_0);
+
+  const mediaContextSettings = cloneSettings({
+    idStorageMode: "internal",
+    includeHeadingContext: true,
+    uploadMedia: true
+  });
+  const mediaHash = computeCardHash("basic", "Bildfrage", "![[pic.png]]");
+  mediaContextSettings.internalCardState["MediaCtx.md"] = {
+    card_0: {
+      ankiId: 5555,
+      deckName: "Standard",
+      modelName: "My-Anki Basic",
+      type: "basic",
+      hash: mediaHash,
+      front: "Bildfrage",
+      back: "![[pic.png]]",
+      cardIndex: 0,
+      mediaUploaded: true,
+      mediaNameMap: { "pic.png": "_pic.png" }
+    }
+  };
+  const mediaCtxClient = createMockClient({
+    5555: {
+      noteId: 5555,
+      modelName: "My-Anki Basic",
+      tags: ["obsidian"],
+      cards: [55550],
+      fields: {
+        Front: { value: "Bildfrage" },
+        Back: { value: '<img src="_pic.png">' },
+        Context: { value: "OldContext" },
+        Source: { value: "" }
+      }
+    }
+  });
+  let reuploadCount = 0;
+  mediaCtxClient.storeMediaFile = async (filename) => {
+    reuploadCount++;
+    return `_${filename}`;
+  };
+  await syncNoteWithAnki({
+    notePath: "MediaCtx.md",
+    content: "#anki\n# NewSection\nBildfrage :: ![[pic.png]]\n",
+    vaultName: "Vault",
+    settings: mediaContextSettings,
+    client: mediaCtxClient,
+    resolveMediaBase64: async () => ({ filename: "pic.png", base64: "AAAA" })
+  });
+  assert.equal(reuploadCount, 1);
+  assert.equal(mediaCtxClient.notes.get(5555).fields.Back.value, '<img src="_pic.png">');
+
+  // 10. Plugin loadSettings safety, applyVaultRenameEvent self/root-folder safety & findVaultMediaFile relative path resolution
+  const origLoad = Module._load;
+  Module._load = function (request, parent, isMain) {
+    if (request === "obsidian") {
+      return {
+        Plugin: class {},
+        Modal: class {},
+        PluginSettingTab: class {},
+        Platform: { isMobile: false }
+      };
+    }
+    return origLoad.apply(this, arguments);
+  };
+  let MyAnkiSyncPlugin;
+  try {
+    delete require.cache[require.resolve("../src/plugin")];
+    MyAnkiSyncPlugin = require("../src/plugin");
+  } finally {
+    Module._load = origLoad;
+  }
+
+  const plugin = new MyAnkiSyncPlugin();
+  plugin.loadData = async () =>
+    JSON.parse(
+      '{"__proto__":{"polluted":true},"flashcardTags":"corrupted","internalCardState":["bad"]}'
+    );
+  await plugin.loadSettings();
+  assert.equal({}.polluted, undefined);
+  assert.deepEqual(plugin.settings.flashcardTags, DEFAULT_SETTINGS.flashcardTags);
+  assert.deepEqual(plugin.settings.internalCardState, {});
+  plugin.settings.flashcardTags.push("#custom");
+  assert.equal(DEFAULT_SETTINGS.flashcardTags.includes("#custom"), false);
+
+  plugin.settings.internalCardState["Note.md"] = { c0: { ankiId: 1 } };
+  assert.equal(plugin.applyVaultRenameEvent({ path: "Note.md", extension: "md" }, "Note.md"), false);
+  assert.ok(plugin.settings.internalCardState["Note.md"]);
+
+  plugin.settings.internalCardState["Sub/A.md"] = { c0: { ankiId: 2 } };
+  assert.equal(plugin.applyVaultRenameEvent({ path: "/", children: [] }, "Sub"), true);
+  assert.ok(plugin.settings.internalCardState["A.md"]);
+
+  const targetPic = { path: "Attachments/pic.png", name: "pic.png" };
+  plugin.app = {
+    metadataCache: { getFirstLinkpathDest: () => null },
+    vault: { getFiles: () => [targetPic] }
+  };
+  assert.equal(plugin.findVaultMediaFile("../Attachments/pic.png", "Notes/Sub.md"), targetPic);
+  assert.equal(plugin.findVaultMediaFile("../../etc/passwd", "Notes/Sub.md"), null);
+});
+
+test("Production Stability: timeouts, error classification, batch chunking, tag dedup, debounced save & fault-isolated sync", async () => {
+  // 1. AnkiConnectClient per-action timeouts & error flags
+  const recordedTimeouts = [];
+  const timeoutClient = new AnkiConnectClient(
+    cloneSettings(),
+    async (_url, bodyStr, timeoutMs) => {
+      const req = JSON.parse(bodyStr);
+      recordedTimeouts.push({ action: req.action, timeoutMs });
+      return { result: null, error: null };
+    }
+  );
+  await timeoutClient.version();
+  await timeoutClient.storeMediaFile("a.png", "AAAA");
+  await timeoutClient.sync();
+  assert.deepEqual(recordedTimeouts, [
+    { action: "version", timeoutMs: 15000 },
+    { action: "storeMediaFile", timeoutMs: 30000 },
+    { action: "sync", timeoutMs: 60000 }
+  ]);
+
+  const badUrlClient = new AnkiConnectClient(cloneSettings({ ankiConnectUrl: "ftp://bad" }));
+  await assert.rejects(() => badUrlClient.version(), (err) => err.isConfigError === true);
+
+  const connErrClient = new AnkiConnectClient(cloneSettings(), async () => {
+    throw new Error("ECONNREFUSED");
+  });
+  await assert.rejects(() => connErrClient.version(), (err) => err.isConnectionError === true);
+
+  const apiErrClient = new AnkiConnectClient(cloneSettings(), async () => ({
+    result: null,
+    error: "duplicate"
+  }));
+  await assert.rejects(() => apiErrClient.version(), (err) => err.isAnkiConnectError === true);
+
+  // 2. Batch chunking (450 IDs -> 200 + 200 + 50) for notesInfo, deleteNotes, and changeDeck
+  const batchCalls = [];
+  const batchClient = new AnkiConnectClient(cloneSettings(), async (_url, bodyStr) => {
+    const req = JSON.parse(bodyStr);
+    batchCalls.push({ action: req.action, params: req.params });
+    if (req.action === "notesInfo") {
+      return {
+        result: req.params.notes.map((id) => ({ noteId: id })),
+        error: null
+      };
+    }
+    return { result: null, error: null };
+  });
+  const ids450 = Array.from({ length: 450 }, (_, i) => i + 1);
+  const infos450 = await batchClient.notesInfo(ids450);
+  assert.equal(infos450.length, 450);
+  await batchClient.deleteNotes(ids450);
+  await batchClient.changeDeck(ids450, "TargetDeck");
+
+  assert.deepEqual(
+    batchCalls.filter((c) => c.action === "notesInfo").map((c) => c.params.notes.length),
+    [200, 200, 50]
+  );
+  assert.deepEqual(
+    batchCalls.filter((c) => c.action === "deleteNotes").map((c) => c.params.notes.length),
+    [200, 200, 50]
+  );
+  assert.deepEqual(
+    batchCalls.filter((c) => c.action === "changeDeck").map((c) => c.params.cards.length),
+    [200, 200, 50]
+  );
+
+  // 3. buildAnkiNotePayload tag normalization & case-insensitive deduplication
+  const tagNormSettings = cloneSettings({ defaultAnkiTags: ["Obsidian"], syncNoteTagsToAnki: true });
+  const tagPayload = buildAnkiNotePayload(
+    {
+      type: "basic",
+      front: "Q",
+      back: "A",
+      deckName: "Standard",
+      tags: ["#//Uni//Mathe/", "#mathe", "#MATHE"]
+    },
+    ["#obsidian", "#Uni/Mathe"],
+    "Vault",
+    "Note.md",
+    tagNormSettings
+  );
+  assert.deepEqual(tagPayload.tags, ["Obsidian", "Uni::Mathe", "mathe"]);
+
+  // 4. syncNoteWithAnki: ensuredDecks prevents duplicate createDeck & write failure preserves state
+  const deckCacheCalls = [];
+  const cachedClient = createMockClient();
+  const origCreateDeck = cachedClient.createDeck.bind(cachedClient);
+  cachedClient.createDeck = async (d) => {
+    deckCacheCalls.push(d);
+    return origCreateDeck(d);
+  };
+  const ensuredDecks = new Set();
+  const noteSettings = cloneSettings({ idStorageMode: "comment" });
+  await syncNoteWithAnki({
+    notePath: "N1.md",
+    content: "#anki\nQ1 :: A1\n",
+    vaultName: "Vault",
+    settings: noteSettings,
+    client: cachedClient,
+    ensuredDecks
+  });
+  const writeFailStats = await syncNoteWithAnki({
+    notePath: "N2.md",
+    content: "#anki\nQ2 :: A2\n",
+    vaultName: "Vault",
+    settings: noteSettings,
+    client: cachedClient,
+    ensuredDecks,
+    writeUpdatedNoteContent: async () => {
+      throw new Error("Disk read-only");
+    }
+  });
+  assert.deepEqual(deckCacheCalls, ["Standard"]);
+  assert.equal(writeFailStats.errors.length, 1);
+  assert.match(writeFailStats.errors[0], /Disk read-only/);
+  assert.equal(Object.keys(noteSettings.internalCardState["N2.md"]).length, 1);
+
+  // 5. Plugin lifecycle: saveSettingsDebounced, onunload modal cleanup + flush, error classification & fault-isolated syncAllNotes
+  const origLoad = Module._load;
+  Module._load = function (request, parent, isMain) {
+    if (request === "obsidian") {
+      return {
+        Plugin: class {},
+        Modal: class {},
+        PluginSettingTab: class {},
+        MarkdownView: class {},
+        Notice: class {},
+        Platform: { isMobile: false }
+      };
+    }
+    return origLoad.apply(this, arguments);
+  };
+  let MyAnkiSyncPlugin;
+  try {
+    delete require.cache[require.resolve("../src/plugin")];
+    MyAnkiSyncPlugin = require("../src/plugin");
+  } finally {
+    Module._load = origLoad;
+  }
+
+  const plugin = new MyAnkiSyncPlugin();
+  plugin.isUnloaded = false;
+  plugin.isSyncing = false;
+  plugin._saveQueue = Promise.resolve();
+  plugin._pendingVaultEvents = [];
+  plugin._openModals = new Set();
+  plugin.settings = cloneSettings();
+
+  let saveCount = 0;
+  plugin.saveData = async () => {
+    saveCount++;
+  };
+
+  plugin.saveSettingsDebounced(20);
+  plugin.saveSettingsDebounced(20);
+  plugin.saveSettingsDebounced(20);
+  await new Promise((r) => setTimeout(r, 50));
+  assert.equal(saveCount, 1);
+
+  let modalClosed = false;
+  const fakeModal = {
+    open() {},
+    close() {
+      modalClosed = true;
+      if (this.onClose) this.onClose();
+    },
+    onClose() {}
+  };
+  plugin.openTrackedModal(fakeModal);
+  assert.equal(plugin._openModals.size, 1);
+  plugin.saveSettingsDebounced(500);
+  plugin.onunload();
+  await plugin._saveQueue;
+  assert.equal(modalClosed, true);
+  assert.equal(plugin._openModals.size, 0);
+  assert.equal(saveCount, 2);
+
+  // Reset for syncSingleNote / syncAllNotes tests
+  plugin.isUnloaded = false;
+  plugin.settings = cloneSettings({ autoSyncAnkiWeb: false });
+  plugin.app = {
+    workspace: { getActiveViewOfType: () => null },
+    vault: {
+      getName: () => "Vault",
+      getMarkdownFiles: () => [
+        { path: "Bad.md", basename: "Bad", extension: "md" },
+        { path: "Good.md", basename: "Good", extension: "md" }
+      ],
+      read: async (f) => {
+        if (f.path === "Bad.md") return "#anki\nQ1 :: A1\n";
+        if (f.path === "Good.md") return "#anki\nQ2 :: A2\n";
+        return "";
+      }
+    }
+  };
+
+  // syncSingleNote: AnkiConnect error must NOT queue offline, connection error MUST queue offline
+  plugin.createAnkiClient = () => ({
+    async ensureModels() {
+      const e = new Error("Model error");
+      e.isAnkiConnectError = true;
+      throw e;
+    }
+  });
+  await plugin.syncSingleNote({ path: "Bad.md", basename: "Bad", extension: "md" }, true);
+  assert.deepEqual(plugin.settings.pendingOfflineNotes, []);
+
+  plugin.createAnkiClient = () => ({
+    async ensureModels() {
+      const e = new Error("Connection refused");
+      e.isConnectionError = true;
+      throw e;
+    }
+  });
+  await plugin.syncSingleNote({ path: "Bad.md", basename: "Bad", extension: "md" }, true);
+  assert.deepEqual(plugin.settings.pendingOfflineNotes, ["Bad.md"]);
+
+  // syncAllNotes: note-level non-connection error on Bad.md does not prevent Good.md from syncing
+  const syncedDecks = [];
+  let addCount = 0;
+  plugin.app.vault.read = async (f) => {
+    if (f.path === "Bad.md") return "#anki\ndeck: BadDeck\nQ1 :: A1\n";
+    if (f.path === "Good.md") return "#anki\ndeck: GoodDeck\nQ2 :: A2\n";
+    return "";
+  };
+  plugin.createAnkiClient = () => ({
+    async ensureModels() {},
+    async createDeck(d) {
+      syncedDecks.push(d);
+      if (d === "BadDeck") {
+        const e = new Error("Deck API error");
+        e.isAnkiConnectError = true;
+        throw e;
+      }
+    },
+    async notesInfo() {
+      return [];
+    },
+    async addNote() {
+      addCount++;
+      return 7002;
+    }
+  });
+  await plugin.syncAllNotes();
+  assert.deepEqual(syncedDecks, ["BadDeck", "GoodDeck"]);
+  assert.ok(plugin.settings.internalCardState["Good.md"]);
+  assert.equal(Object.values(plugin.settings.internalCardState["Good.md"])[0].ankiId, 7002);
+
+  // syncAllNotes: connection error aborts immediately without proceeding to Good.md
+  const connAbortDecks = [];
+  plugin.settings.internalCardState = {};
+  plugin.createAnkiClient = () => ({
+    async ensureModels() {},
+    async createDeck(d) {
+      connAbortDecks.push(d);
+      const e = new Error("Connection lost");
+      e.isConnectionError = true;
+      throw e;
+    }
+  });
+  await plugin.syncAllNotes();
+  assert.deepEqual(connAbortDecks, ["BadDeck"]);
+  assert.equal(plugin.settings.internalCardState["Good.md"], undefined);
 });

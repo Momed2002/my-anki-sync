@@ -457,6 +457,13 @@
   font-size: 0.85em;
 }
 
+.my-anki-io-toolgroup {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
 /* Preview Modal & Mass Delete Confirmation */
 .modal.my-anki-preview-modal {
   width: min(92vw, 760px);

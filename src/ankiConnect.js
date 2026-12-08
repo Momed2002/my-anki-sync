@@ -312,6 +312,24 @@ try {
   ];
 }
 
+function getOwn(obj, key) {
+  if (!obj || typeof obj !== "object") return undefined;
+  return Object.prototype.hasOwnProperty.call(obj, key) ? obj[key] : undefined;
+}
+
+function sanitizeUrlForDisplay(url) {
+  const raw = String(url || "").trim();
+  if (!raw) return "";
+  try {
+    const parsed = new URL(raw);
+    if (parsed.username) parsed.username = "***";
+    if (parsed.password) parsed.password = "***";
+    return parsed.toString().replace(/\/+$/, "");
+  } catch (_) {
+    return raw.replace(/\/\/[^/@\s]+@/, "//***@").replace(/\/+$/, "");
+  }
+}
+
 /**
  * Normalize an IP address or host string (e.g. "192.168.178.50" or "192.168.178.50:8765")
  * into a full AnkiConnect URL ("http://192.168.178.50:8765").
@@ -321,7 +339,7 @@ try {
  */
 function normalizeHostToAnkiUrl(rawIpOrUrl) {
   const trimmed = String(rawIpOrUrl || "").trim().replace(/\/+$/, "");
-  if (!trimmed || /[\s\x00-\x1f]/.test(trimmed)) return "";
+  if (!trimmed || /[\s\x00-\x1f\x7f]/.test(trimmed)) return "";
 
   if (
     /^[a-z][a-z0-9+.-]*:(?!\d+(?:[/?#]|$))/i.test(trimmed) &&
@@ -366,6 +384,17 @@ function resolveAnkiConnectUrl(settings) {
   return normalizeHostToAnkiUrl(settings?.ankiConnectUrl || "http://127.0.0.1:8765");
 }
 
+const ANKI_BATCH_SIZE = 200;
+
+function normalizeAnkiTag(rawTag) {
+  return String(rawTag || "")
+    .trim()
+    .replace(/^#/, "")
+    .replace(/\s+/g, "_")
+    .replace(/\/+/g, "::")
+    .replace(/^:+|:+$/g, "");
+}
+
 class AnkiConnectClient {
   /**
    * @param {object} settings
@@ -380,11 +409,19 @@ class AnkiConnectClient {
     return resolveAnkiConnectUrl(this.settings);
   }
 
-  async invoke(action, params = {}) {
+  async invoke(action, params = {}, options = {}) {
     const url = this.getEndpointUrl();
     if (!url) {
-      throw new Error("Ungültige AnkiConnect-URL konfiguriert.");
+      const cfgErr = new Error("Ungültige AnkiConnect-URL konfiguriert.");
+      cfgErr.isConfigError = true;
+      throw cfgErr;
     }
+    const defaultTimeoutMs =
+      action === "sync" ? 60000 : action === "storeMediaFile" ? 30000 : 15000;
+    const timeoutMs =
+      Number.isFinite(options?.timeoutMs) && options.timeoutMs > 0
+        ? options.timeoutMs
+        : defaultTimeoutMs;
     const payload = {
       action,
       version: 6,
@@ -399,13 +436,13 @@ class AnkiConnectClient {
 
     try {
       if (this.httpTransport) {
-        responseData = await this.httpTransport(url, bodyStr);
+        responseData = await this.httpTransport(url, bodyStr, timeoutMs);
       } else {
         const controller =
           typeof AbortController !== "undefined" ? new AbortController() : null;
         let timeoutId = null;
         if (controller) {
-          timeoutId = setTimeout(() => controller.abort(), 15000);
+          timeoutId = setTimeout(() => controller.abort(), timeoutMs);
         }
         try {
           const fetchOpts = {
@@ -426,17 +463,31 @@ class AnkiConnectClient {
         }
       }
     } catch (err) {
-      throw new Error(
-        `Verbindung zu AnkiConnect (${url}) fehlgeschlagen. (${err.message})`
+      const connErr = new Error(
+        `Verbindung zu AnkiConnect (${sanitizeUrlForDisplay(url)}) fehlgeschlagen. (${err.message})`
       );
+      connErr.isConnectionError = true;
+      throw connErr;
     }
 
-    if (!responseData || typeof responseData !== "object") {
-      throw new Error(`Ungültige Antwort von AnkiConnect bei Aktion "${action}".`);
+    if (
+      !responseData ||
+      typeof responseData !== "object" ||
+      Array.isArray(responseData) ||
+      (!Object.prototype.hasOwnProperty.call(responseData, "result") &&
+        !Object.prototype.hasOwnProperty.call(responseData, "error"))
+    ) {
+      const apiErr = new Error(
+        `Ungültige Antwort von AnkiConnect bei Aktion "${action}".`
+      );
+      apiErr.isAnkiConnectError = true;
+      throw apiErr;
     }
 
     if (responseData.error) {
-      throw new Error(`AnkiConnect Fehler (${action}): ${responseData.error}`);
+      const apiErr = new Error(`AnkiConnect Fehler (${action}): ${responseData.error}`);
+      apiErr.isAnkiConnectError = true;
+      throw apiErr;
     }
 
     return responseData.result;
@@ -505,7 +556,21 @@ class AnkiConnectClient {
 
   async notesInfo(notes) {
     if (!notes || notes.length === 0) return [];
-    return this.invoke("notesInfo", { notes });
+    if (notes.length <= ANKI_BATCH_SIZE) {
+      return this.invoke("notesInfo", { notes });
+    }
+    const allInfos = [];
+    for (let i = 0; i < notes.length; i += ANKI_BATCH_SIZE) {
+      const batch = notes.slice(i, i + ANKI_BATCH_SIZE);
+      const res = await this.invoke("notesInfo", { notes: batch });
+      if (!Array.isArray(res)) {
+        const apiErr = new Error("AnkiConnect notesInfo gab keine gültige Antwort zurück.");
+        apiErr.isAnkiConnectError = true;
+        throw apiErr;
+      }
+      allInfos.push(...res);
+    }
+    return allInfos;
   }
 
   async addNote(note) {
@@ -530,7 +595,13 @@ class AnkiConnectClient {
 
   async deleteNotes(notes) {
     if (!notes || notes.length === 0) return;
-    return this.invoke("deleteNotes", { notes });
+    if (notes.length <= ANKI_BATCH_SIZE) {
+      return this.invoke("deleteNotes", { notes });
+    }
+    for (let i = 0; i < notes.length; i += ANKI_BATCH_SIZE) {
+      const batch = notes.slice(i, i + ANKI_BATCH_SIZE);
+      await this.invoke("deleteNotes", { notes: batch });
+    }
   }
 
   async addTags(notes, tags) {
@@ -545,7 +616,13 @@ class AnkiConnectClient {
 
   async changeDeck(cards, deck) {
     if (!cards || cards.length === 0) return;
-    return this.invoke("changeDeck", { cards, deck });
+    if (cards.length <= ANKI_BATCH_SIZE) {
+      return this.invoke("changeDeck", { cards, deck });
+    }
+    for (let i = 0; i < cards.length; i += ANKI_BATCH_SIZE) {
+      const batch = cards.slice(i, i + ANKI_BATCH_SIZE);
+      await this.invoke("changeDeck", { cards: batch, deck });
+    }
   }
 
   async storeMediaFile(filename, dataBase64) {
@@ -631,11 +708,21 @@ function buildAnkiNotePayload(card, noteTags, vaultName, notePath, settings) {
     }
   }
 
-  const tagSet = new Set(
-    (settings.defaultAnkiTags || [])
-      .map((t) => String(t || "").trim().replace(/^#/, "").replace(/\s+/g, "_"))
-      .filter(Boolean)
-  );
+  const tags = [];
+  const seenLowerTags = new Set();
+  const addUniqueTag = (rawVal) => {
+    const clean = normalizeAnkiTag(rawVal);
+    if (!clean) return;
+    const lower = clean.toLowerCase();
+    if (!seenLowerTags.has(lower)) {
+      seenLowerTags.add(lower);
+      tags.push(clean);
+    }
+  };
+
+  for (const defTag of settings.defaultAnkiTags || []) {
+    addUniqueTag(defTag);
+  }
 
   const combinedTags = [
     ...(Array.isArray(noteTags) ? noteTags : []),
@@ -659,14 +746,19 @@ function buildAnkiNotePayload(card, noteTags, vaultName, notePath, settings) {
       .filter(Boolean);
 
     for (const rawTag of combinedTags) {
-      const cleanTag = String(rawTag || "").trim().replace(/^#/, "").replace(/\s+/g, "_");
+      const cleanTag = String(rawTag || "")
+        .trim()
+        .replace(/^#/, "")
+        .replace(/\s+/g, "_")
+        .replace(/^\/+|\/+$/g, "")
+        .replace(/\/+/g, "/");
       if (!cleanTag) continue;
       const lowerTag = cleanTag.toLowerCase();
       const isExcluded = excludedPrefixes.some(
         (prefix) => lowerTag === prefix || lowerTag.startsWith(`${prefix}/`)
       );
       if (!isExcluded) {
-        tagSet.add(cleanTag.replace(/\//g, "::"));
+        addUniqueTag(cleanTag);
       }
     }
   }
@@ -675,7 +767,7 @@ function buildAnkiNotePayload(card, noteTags, vaultName, notePath, settings) {
     deckName: card.deckName,
     modelName,
     fields,
-    tags: Array.from(tagSet),
+    tags,
     mediaRefs
   };
 }
@@ -770,7 +862,8 @@ async function syncNoteWithAnki({
   globalActiveAnkiIds = null,
   globalActiveCardHashes = null,
   otherNoteHashesByPath = null,
-  deferredDeletions = null
+  deferredDeletions = null,
+  ensuredDecks = null
 }) {
   const parsed = parseNote(content, notePath, settings, { forceScan });
 
@@ -791,9 +884,10 @@ async function syncNoteWithAnki({
   if (!settings.internalCardState) {
     settings.internalCardState = {};
   }
-  const previousNoteState = settings.internalCardState[notePath] || {};
+  const previousNoteState = getOwn(settings.internalCardState, notePath) || {};
   const nextNoteState = {};
   const prevEntries = normalizePrevEntries(previousNoteState);
+  const pendingOtherStateRemovals = [];
 
   // Deduplicate copy-pasted <!--anki:ID--> comments within the same note
   const cardsByAnkiId = new Map();
@@ -836,7 +930,7 @@ async function syncNoteWithAnki({
           if (otherPath === notePath || !otherState) continue;
           for (const [entryKey, entry] of Object.entries(otherState)) {
             if (entry && normalizeAnkiId(entry.ankiId) === normalizeAnkiId(card.ankiId)) {
-              delete otherState[entryKey];
+              pendingOtherStateRemovals.push({ otherState, entryKey });
             }
           }
         }
@@ -943,14 +1037,19 @@ async function syncNoteWithAnki({
       if (adopted) {
         card.ankiId = adopted.ankiId;
         usedStateIds.add(adopted.ankiId);
-        delete adopted.otherState[adopted.entryKey];
+        pendingOtherStateRemovals.push({
+          otherState: adopted.otherState,
+          entryKey: adopted.entryKey
+        });
       }
     }
   }
 
   const requiredDecks = new Set(parsed.cards.map((c) => c.deckName));
   for (const dName of requiredDecks) {
+    if (ensuredDecks instanceof Set && ensuredDecks.has(dName)) continue;
     await client.createDeck(dName);
+    if (ensuredDecks instanceof Set) ensuredDecks.add(dName);
   }
 
   const existingIdsToQuery = parsed.cards
@@ -1007,13 +1106,15 @@ async function syncNoteWithAnki({
       prevRecord.hash === card.hash &&
       prevRecord.mediaUploaded
     ) {
+      const candidateFields = { ...payload.fields };
       for (const [origName, storedName] of Object.entries(prevRecord.mediaNameMap || {})) {
-        replaceStoredMediaName(payload.fields, origName, storedName);
+        replaceStoredMediaName(candidateFields, origName, storedName);
       }
-      const fieldsMatchExisting = Object.entries(payload.fields).every(
+      const fieldsMatchExisting = Object.entries(candidateFields).every(
         ([k, v]) => (existingInfo.fields?.[k]?.value ?? "") === v
       );
       if (fieldsMatchExisting) {
+        payload.fields = candidateFields;
         skipMediaUpload = true;
         Object.assign(cardMediaNameMap, prevRecord.mediaNameMap || {});
       }
@@ -1028,9 +1129,21 @@ async function syncNoteWithAnki({
     ) {
       cardMediaUploaded = false;
       for (const mediaRef of payload.mediaRefs) {
+        const refFileName = mediaRef
+          .replace(/\\/g, "/")
+          .split("#")[0]
+          .split("?")[0]
+          .trim()
+          .split("/")
+          .pop()
+          .toLowerCase();
         if (uploadedMediaMap.has(mediaRef)) {
           const cached = uploadedMediaMap.get(mediaRef);
           replaceStoredMediaName(payload.fields, cached.targetFileName, cached.storedName);
+          if (refFileName && refFileName !== cached.targetFileName) {
+            replaceStoredMediaName(payload.fields, refFileName, cached.storedName);
+            cardMediaNameMap[refFileName] = cached.storedName;
+          }
           cardMediaNameMap[cached.targetFileName] = cached.storedName;
           continue;
         }
@@ -1045,6 +1158,10 @@ async function syncNoteWithAnki({
             const effectiveStoredName =
               typeof storedName === "string" && storedName ? storedName : targetFileName;
             replaceStoredMediaName(payload.fields, targetFileName, effectiveStoredName);
+            if (refFileName && refFileName !== targetFileName) {
+              replaceStoredMediaName(payload.fields, refFileName, effectiveStoredName);
+              cardMediaNameMap[refFileName] = effectiveStoredName;
+            }
             cardMediaNameMap[targetFileName] = effectiveStoredName;
             uploadedMediaMap.set(mediaRef, {
               targetFileName,
@@ -1267,6 +1384,13 @@ async function syncNoteWithAnki({
     }
   }
 
+  // Commit deferred cross-note ownership removals after card sync succeeds
+  for (const item of pendingOtherStateRemovals) {
+    if (item.otherState && Object.prototype.hasOwnProperty.call(item.otherState, item.entryKey)) {
+      delete item.otherState[item.entryKey];
+    }
+  }
+
   // Protect cards whose <!--anki:ID--> comment still exists in the note (e.g. temporary syntax typo)
   const rawCommentIds = extractCommentIdsFromContent(content);
   for (const prevEntry of prevEntries) {
@@ -1290,7 +1414,7 @@ async function syncNoteWithAnki({
             }
             const targetState = settings.internalCardState[targetPath];
             const alreadyHasHashId = Object.values(targetState).some(
-              (e) => e && e.ankiId && e.hash === prevEntry.hash
+              (e) => e && normalizeAnkiId(e.ankiId) && e.hash === prevEntry.hash
             );
             if (!alreadyHasHashId) {
               targetState[`transferred_${prevEntry.ankiId}`] = {
@@ -1374,25 +1498,31 @@ async function syncNoteWithAnki({
   settings.internalCardState[notePath] = nextNoteState;
 
   if (writeUpdatedNoteContent) {
-    if (settings.idStorageMode === "internal" && stats.errors.length === 0) {
-      if (ANKI_ID_COMMENT_REGEX.test(content)) {
-        const cleanedContent = stripAnkiCommentsFromContent(content);
-        if (cleanedContent !== content) {
-          await writeUpdatedNoteContent(cleanedContent);
+    try {
+      if (settings.idStorageMode === "internal" && stats.errors.length === 0) {
+        if (ANKI_ID_COMMENT_REGEX.test(content)) {
+          const cleanedContent = stripAnkiCommentsFromContent(content);
+          if (cleanedContent !== content) {
+            await writeUpdatedNoteContent(cleanedContent);
+          }
+        }
+      } else if (
+        settings.idStorageMode === "comment" &&
+        commentUpdates.length > 0
+      ) {
+        const updatedContent = applyAnkiIdsToNoteContent(
+          content,
+          commentUpdates,
+          settings
+        );
+        if (updatedContent !== content) {
+          await writeUpdatedNoteContent(updatedContent);
         }
       }
-    } else if (
-      settings.idStorageMode === "comment" &&
-      commentUpdates.length > 0
-    ) {
-      const updatedContent = applyAnkiIdsToNoteContent(
-        content,
-        commentUpdates,
-        settings
+    } catch (writeErr) {
+      stats.errors.push(
+        `Fehler beim Aktualisieren der Notiz (${notePath}): ${writeErr.message}`
       );
-      if (updatedContent !== content) {
-        await writeUpdatedNoteContent(updatedContent);
-      }
     }
   }
 
@@ -1410,14 +1540,15 @@ async function cleanupDeletedNoteState({
   globalActiveAnkiIds = null,
   globalActiveCardHashes = null,
   otherNoteHashesByPath = null,
-  deferredDeletions = null
+  deferredDeletions = null,
+  ensuredDecks = null
 }) {
   const stats = { deleted: 0, errors: [] };
-  if (!settings.internalCardState || !settings.internalCardState[notePath]) {
+  const previousNoteState = getOwn(settings.internalCardState, notePath);
+  if (!settings.internalCardState || !previousNoteState) {
     return stats;
   }
 
-  const previousNoteState = settings.internalCardState[notePath] || {};
   const prevEntries = normalizePrevEntries(previousNoteState);
   if (prevEntries.length === 0) {
     delete settings.internalCardState[notePath];
@@ -1537,7 +1668,7 @@ function previewNoteSyncDiff({ notePath, content, vaultName, settings }) {
   const eligibilityCheck = parseNote(content, notePath, settings, { forceScan: false });
   const eligible = eligibilityCheck.eligible;
 
-  const previousNoteState = settings?.internalCardState?.[notePath] || {};
+  const previousNoteState = getOwn(settings?.internalCardState, notePath) || {};
   const prevEntries = normalizePrevEntries(previousNoteState);
   const cards = parsed.cards.map((c) => ({ ...c }));
 
@@ -1733,6 +1864,7 @@ module.exports = {
   CARD_CSS,
   getModelDefinitions,
   normalizeHostToAnkiUrl,
+  sanitizeUrlForDisplay,
   resolveAnkiConnectUrl,
   AnkiConnectClient,
   buildAnkiNotePayload,

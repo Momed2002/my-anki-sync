@@ -126,7 +126,7 @@ function parseOcclusionBlock(rawBody, defaultMode = "hide-all") {
       if (wikiMatch) {
         imageRef = wikiMatch[1].trim();
       } else if (mdMatch) {
-        imageRef = safeDecodeURIComponent(mdMatch[1].trim());
+        imageRef = safeDecodeURIComponent(mdMatch[1].trim().replace(/^<|>$/g, ""));
       } else {
         imageRef = rawImg.replace(/^\[\[|\]\]$/g, "").trim();
       }
@@ -283,12 +283,14 @@ function computeBlockLines(lines, startIdx = 0) {
         const marker = fenceMatch[1];
         const infoStr = (fenceMatch[2] || "").trim().toLowerCase();
         if (!inFence) {
-          inFence = true;
-          fenceChar = marker[0];
-          fenceLen = marker.length;
-          fenceLang = infoStr;
-          fenceStartLine = i;
-          continue;
+          if (!(marker[0] === "`" && infoStr.includes("`"))) {
+            inFence = true;
+            fenceChar = marker[0];
+            fenceLen = marker.length;
+            fenceLang = infoStr;
+            fenceStartLine = i;
+            continue;
+          }
         } else if (marker[0] === fenceChar && marker.length >= fenceLen && infoStr === "") {
           for (let k = fenceStartLine; k <= i; k++) {
             lineInBlock[k] = true;
@@ -321,7 +323,7 @@ function computeBlockLines(lines, startIdx = 0) {
         continue;
       }
     } else {
-      if (/(?:^|[^\\])\$\$/.test(trimmed)) {
+      if (/(?:^|[^\\])(?:\\\\)*\$\$/.test(trimmed)) {
         for (let k = mathStartLine; k <= i; k++) {
           lineInBlock[k] = true;
         }
@@ -375,6 +377,18 @@ function parseYamlScalar(rawValue) {
 }
 
 /**
+ * Strip inline code spans, single-line math ($...$ / $$...$$), and HTML comments before tag scanning.
+ * @param {string} line
+ * @returns {string}
+ */
+function stripNonTagSpansFromLine(line) {
+  return stripInlineCodeSpans(line)
+    .replace(/\$\$([\s\S]+?)\$\$/g, " ")
+    .replace(INLINE_MATH_REGEX, (_, prefix) => `${prefix} `)
+    .replace(/<!--[\s\S]*?-->/g, " ");
+}
+
+/**
  * Parse YAML frontmatter, inline tags, and top-level deck directives from a markdown document.
  */
 function parseMetadata(lines) {
@@ -384,7 +398,7 @@ function parseMetadata(lines) {
   let firstInlineDeck = null;
   let frontmatterEndLine = -1;
 
-  if (lines.length > 0 && lines[0].trim() === "---") {
+  if (lines.length > 0 && lines[0].replace(/^\uFEFF/, "").trim() === "---") {
     for (let i = 1; i < lines.length; i++) {
       const trimmed = lines[i].trim();
       if (trimmed === "---" || trimmed === "...") {
@@ -450,7 +464,7 @@ function parseMetadata(lines) {
             frontmatterTags.add(norm);
           }
           continue;
-        } else if (/^\S+\s*:/.test(rawLine)) {
+        } else if (/^[^\s#][^:]*:/.test(rawLine)) {
           inTagsList = false;
         }
       }
@@ -469,7 +483,7 @@ function parseMetadata(lines) {
       firstInlineDeck = inlineDeckMatch[1].trim();
     }
 
-    const cleaned = stripInlineCodeSpans(line).replace(/<!--[\s\S]*?-->/g, " ");
+    const cleaned = stripNonTagSpansFromLine(line);
 
     const tagRegex = /(?:^|\s)(#[a-zA-Z0-9_\-/äöüÄÖÜß.]+)/g;
     let m;
@@ -527,7 +541,7 @@ function protectCodeInText(text, tokenPrefix) {
     const line = rawLines[i];
     if (!inFence) {
       const openMatch = line.match(/^[ \t]*(`{3,}|~{3,})[ \t]*([^\r\n]*)$/);
-      if (openMatch) {
+      if (openMatch && !(openMatch[1][0] === "`" && (openMatch[2] || "").includes("`"))) {
         inFence = true;
         fenceChar = openMatch[1][0];
         fenceLen = openMatch[1].length;
@@ -857,7 +871,7 @@ function compileCustomClozePattern(patternStr) {
   if (!trimmed) return null;
 
   const structMatch = trimmed.match(
-    /^(.*?)\[123(\S*?)\]answer\[(\S*?)hint\](.+?)$/
+    /^(.+?)\[123(\S*?)\]answer\[(\S*?)hint\](.+?)$/
   );
   if (structMatch) {
     const rawPrefix = structMatch[1];
@@ -913,19 +927,22 @@ function processClozeText(text, settings) {
   let nextAutoClozeNum = 1;
 
   const existingAnkiClozes = [];
-  working = working.replace(
-    /\{\{c([1-9]\d*)::((?:(?!\{\{)[\s\S])+?)\}\}(?!\})/g,
-    (match, numStr) => {
-      hasCloze = true;
-      const num = Number(numStr);
-      if (num >= nextAutoClozeNum) {
-        nextAutoClozeNum = num + 1;
+  const protectExistingAnkiClozes = () => {
+    working = working.replace(
+      /\{\{c([1-9]\d*)::((?:(?!\{\{)[\s\S])+?)\}\}(?!\})/g,
+      (match, numStr) => {
+        hasCloze = true;
+        const num = Number(numStr);
+        if (num >= nextAutoClozeNum) {
+          nextAutoClozeNum = num + 1;
+        }
+        const token = `\x00ANKI_CLOZE_${existingAnkiClozes.length}\x00`;
+        existingAnkiClozes.push(match);
+        return token;
       }
-      const token = `\x00ANKI_CLOZE_${existingAnkiClozes.length}\x00`;
-      existingAnkiClozes.push(match);
-      return token;
-    }
-  );
+    );
+  };
+  protectExistingAnkiClozes();
 
   // Protect block math and inline math so LaTeX braces like `$\frac{{a}}{{b}}$` are never turned into clozes,
   // while outer clozes like `{{$2^{10}$}}` still match cleanly.
@@ -940,6 +957,7 @@ function processClozeText(text, settings) {
     protectedMath.push(fullMatch.slice(prefix.length));
     return `${prefix}${token}`;
   });
+  protectExistingAnkiClozes();
 
   const makeAnkiCloze = (idStr, answer, hint) => {
     const cleanAnswer = String(answer || "").trim();
@@ -977,6 +995,7 @@ function processClozeText(text, settings) {
     : [];
 
   for (const patStr of customPatterns) {
+    if (typeof patStr !== "string") continue;
     if (patStr.startsWith("==") && !settings.convertHighlightsToClozes) continue;
     if (patStr.startsWith("**") && !settings.convertBoldTextToClozes) continue;
     if (patStr.startsWith("{{") && !settings.convertCurlyBracketsToClozes) continue;
@@ -1227,8 +1246,12 @@ function parseNote(content, notePath, settings, options = {}) {
   const multilineRevSep = String(settings.multilineReversedSeparator || "??").trim();
   const endMarker = String(settings.multilineEndMarker || "").trim();
 
-  const singleSep = String(settings.singleLineSeparator || "::");
-  const singleRevSep = String(settings.singleLineReversedSeparator || ":::");
+  const singleSep = String(settings.singleLineSeparator || "").trim()
+    ? String(settings.singleLineSeparator)
+    : "::";
+  const singleRevSep = String(settings.singleLineReversedSeparator || "").trim()
+    ? String(settings.singleLineReversedSeparator)
+    : ":::";
   const sepCandidates = [
     { sep: singleRevSep, type: "reversed" },
     { sep: singleSep, type: "basic" }
@@ -1321,8 +1344,11 @@ function parseNote(content, notePath, settings, options = {}) {
     if (!lineInBlock[i]) {
       const inlineDeckMatch = rawLine.match(INLINE_DECK_DIRECTIVE_REGEX);
       if (inlineDeckMatch) {
-        const prefixParts = settings.deckPrefix
-          ? String(settings.deckPrefix).trim().split(/::|\//).map((s) => s.trim()).filter(Boolean)
+        const normalizedPrefix = settings.deckPrefix
+          ? normalizeDeckString(settings.deckPrefix)
+          : "";
+        const prefixParts = normalizedPrefix
+          ? normalizedPrefix.split("::").filter(Boolean)
           : [];
         const newDeck = normalizeDeckString(inlineDeckMatch[1], prefixParts);
         if (newDeck) {
@@ -1691,7 +1717,7 @@ function parseNote(content, notePath, settings, options = {}) {
   const noteLevelTagSet = new Set(metadata.frontmatterTags || []);
   for (let i = startLineIdx; i < lines.length; i++) {
     if (lineInBlock[i] || cardLineSet.has(i)) continue;
-    const cleaned = stripInlineCodeSpans(lines[i]).replace(/<!--[\s\S]*?-->/g, " ");
+    const cleaned = stripNonTagSpansFromLine(lines[i]);
     const tagRegex = /(?:^|\s)(#[a-zA-Z0-9_\-/äöüÄÖÜß.]+)/g;
     let m;
     while ((m = tagRegex.exec(cleaned)) !== null) {
@@ -1823,6 +1849,7 @@ module.exports = {
   INLINE_MATH_REGEX,
   safeDecodeURIComponent,
   findInlineCodeRanges,
+  stripInlineCodeSpans,
   computeBlockLines,
   computeCardHash,
   parseOcclusionBlock,

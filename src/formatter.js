@@ -60,7 +60,7 @@ function formatMarkdownForAnki(markdown) {
     const line = rawLines[i];
     if (!inFence) {
       const openMatch = line.match(/^[ \t]*(`{3,}|~{3,})[ \t]*([^\n]*)$/);
-      if (openMatch) {
+      if (openMatch && !(openMatch[1][0] === "`" && (openMatch[2] || "").includes("`"))) {
         inFence = true;
         fenceChar = openMatch[1][0];
         fenceLen = openMatch[1].length;
@@ -166,7 +166,7 @@ function formatMarkdownForAnki(markdown) {
     const cleanUrl = rawUrl.trim().replace(/^<|>$/g, "");
     if (
       (/^https?:\/\//i.test(cleanUrl) || SAFE_DATA_IMAGE_URI_REGEX.test(cleanUrl)) &&
-      !/[\x00-\x1f]/.test(cleanUrl)
+      !/[\x00-\x1f\x7f]/.test(cleanUrl)
     ) {
       return putPlaceholder(
         `<img src="${escapeHtml(cleanUrl)}" alt="${escapeHtml(alt)}">`
@@ -197,7 +197,7 @@ function formatMarkdownForAnki(markdown) {
   // 6b. Convert Standard Markdown Links [label](url) for safe protocols (https, http, mailto, obsidian)
   text = text.replace(/\[([^\]]+)\]\(([^)]+)\)/g, (fullMatch, label, rawUrl) => {
     const cleanUrl = rawUrl.trim().replace(/^<|>$/g, "");
-    if (SAFE_LINK_PROTOCOL_REGEX.test(cleanUrl) && !/[\x00-\x1f]/.test(cleanUrl)) {
+    if (SAFE_LINK_PROTOCOL_REGEX.test(cleanUrl) && !/[\x00-\x1f\x7f]/.test(cleanUrl)) {
       return putPlaceholder(
         `<a class="my-anki-link" href="${escapeHtml(cleanUrl)}">${escapeHtml(
           label.trim() || cleanUrl
@@ -237,12 +237,12 @@ function formatMarkdownForAnki(markdown) {
       .replace(/(^|[^*])\*([^\s*](?:[^\n*]*?[^\s*])?)\*(?!\*)/g, "$1<em>$2</em>")
       // Underscore Bold __text__ (word-boundary safe so snake_case_names stay intact)
       .replace(
-        /(^|[\s(\[{"'])__([^\s_](?:[^\n_]*?[^\s_])?)__(?=[\s)\]}"'.,!?;:]|$)/g,
+        /(^|[\s(\[{"'\x00])__([^\s_](?:[^\n_]*?[^\s_])?)__(?=[\s)\]}"'.,!?;:\x00]|$)/g,
         "$1<strong>$2</strong>"
       )
       // Underscore Italic _text_ (word-boundary safe so snake_case_names stay intact)
       .replace(
-        /(^|[\s(\[{"'])_([^\s_](?:[^\n_]*?[^\s_])?)_(?=[\s)\]}"'.,!?;:]|$)/g,
+        /(^|[\s(\[{"'\x00])_([^\s_](?:[^\n_]*?[^\s_])?)_(?=[\s)\]}"'.,!?;:\x00]|$)/g,
         "$1<em>$2</em>"
       )
       // Highlight ==text== (if not converted to cloze)

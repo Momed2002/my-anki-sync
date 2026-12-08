@@ -125,12 +125,10 @@ function extractDeckFromTag(rawTag, settings) {
 function resolveDeckName(notePath, settings, noteMeta = {}) {
   const prefixParts = [];
   if (settings.deckPrefix && String(settings.deckPrefix).trim()) {
-    const cleanPrefix = String(settings.deckPrefix)
-      .trim()
-      .split(/::|\//)
-      .map((s) => s.trim())
-      .filter(Boolean);
-    prefixParts.push(...cleanPrefix);
+    const normalizedPrefix = normalizeDeckString(settings.deckPrefix);
+    if (normalizedPrefix) {
+      prefixParts.push(...normalizedPrefix.split("::").filter(Boolean));
+    }
   }
 
   // 1. Inline deck directive (e.g. `deck: 3. Semester / Verteilte-Systeme 1`)
@@ -207,7 +205,7 @@ function resolveDeckName(notePath, settings, noteMeta = {}) {
   }
 
   // 5. Fallback to defaultDeck
-  const fallback = String(settings.defaultDeck || "Default").trim() || "Default";
+  const fallback = normalizeDeckString(settings.defaultDeck || "Default") || "Default";
   if (prefixParts.length > 0 && (fallback === "Default" || fallback === "Standard")) {
     return prefixParts.join("::");
   }
@@ -221,7 +219,9 @@ function resolveDeckName(notePath, settings, noteMeta = {}) {
  * @returns {boolean}
  */
 function isPathIgnored(notePath, settings) {
-  const normalizedPath = String(notePath || "").replace(/\\/g, "/");
+  const normalizedPath = String(notePath || "")
+    .replace(/\\/g, "/")
+    .replace(/^\/+/, "");
   if (normalizedPath.endsWith(".excalidraw.md")) {
     return true;
   }
@@ -264,12 +264,14 @@ function checkNoteEligibility(notePath, noteTags, settings, extraMeta = {}) {
     return { eligible: false, matchedTag: null };
   }
 
-  const normalizedNoteTags = (noteTags || []).map(normalizeTag).filter(Boolean);
+  const tagPairs = (noteTags || [])
+    .map((raw) => ({ raw, norm: normalizeTag(raw) }))
+    .filter((p) => Boolean(p.norm));
 
   // Check ignored tags first
   const ignoredTags = (settings.ignoredTags || []).map(normalizeTag).filter(Boolean);
-  for (const noteTag of normalizedNoteTags) {
-    if (ignoredTags.some((ig) => noteTag === ig || noteTag.startsWith(ig + "/"))) {
+  for (const pair of tagPairs) {
+    if (ignoredTags.some((ig) => pair.norm === ig || pair.norm.startsWith(ig + "/"))) {
       return { eligible: false, matchedTag: null };
     }
   }
@@ -287,20 +289,18 @@ function checkNoteEligibility(notePath, noteTags, settings, extraMeta = {}) {
     return { eligible: true, matchedTag: null };
   }
 
-  for (let i = 0; i < normalizedNoteTags.length; i++) {
-    const noteTag = normalizedNoteTags[i];
+  for (const pair of tagPairs) {
     for (const reqTag of requiredTags) {
-      if (noteTag === reqTag || noteTag.startsWith(reqTag + "/")) {
-        return { eligible: true, matchedTag: noteTags[i] };
+      if (pair.norm === reqTag || pair.norm.startsWith(reqTag + "/")) {
+        return { eligible: true, matchedTag: pair.raw };
       }
     }
   }
 
   // Also check if user used #deck/... or #kategorie/...
-  for (let i = 0; i < normalizedNoteTags.length; i++) {
-    const noteTag = normalizedNoteTags[i];
-    if (noteTag.startsWith("#deck/") || noteTag.startsWith("#kategorie/")) {
-      return { eligible: true, matchedTag: noteTags[i] };
+  for (const pair of tagPairs) {
+    if (pair.norm.startsWith("#deck/") || pair.norm.startsWith("#kategorie/")) {
+      return { eligible: true, matchedTag: pair.raw };
     }
   }
 
